@@ -8,6 +8,10 @@
 # Shown in every message, so that several clusters can share a channel.
 cluster: production
 
+# The time zone that hours and excludeHours of a match are written in, by
+# its IANA name. UTC when it is not set.
+timezone: Europe/Warsaw
+
 # How far back jeblog looks when it starts. Crashes and events older than
 # this are ignored.
 maxAge: 10m
@@ -58,22 +62,24 @@ sinks:
   - name: stdout
     type: stdout
 
-  # Slack through an incoming webhook: one webhook, one channel.
+  # Slack with the bot token of a Slack app (scope chat:write). One token
+  # serves every channel the app has been added to: a sink per channel.
   - name: slack-ops
     type: slack
     slack:
-      webhookURL: ${SLACK_WEBHOOK_OPS}
+      token: ${SLACK_TOKEN}
+      channel: "#ops-alerts"
       # Log lines shown in a message (default 30; Slack caps a block at 3000 characters).
       logLines: 30
+      # Address of chat.postMessage, when Slack is reached through a proxy.
+      # apiURL: https://slack.com/api/chat.postMessage
 
-  # Slack through a bot token: one token, any channel the bot is in.
+  # Slack through an incoming webhook instead. A webhook posts to the one
+  # channel it was created for.
   - name: slack-shop
     type: slack
     slack:
-      token: ${SLACK_TOKEN}
-      channel: "#shop-alerts"
-      # Address of chat.postMessage, when Slack is reached through a proxy.
-      # apiURL: https://slack.com/api/chat.postMessage
+      webhookURL: ${SLACK_WEBHOOK_SHOP}
 
   - name: mail
     type: email
@@ -182,6 +188,22 @@ routes:
       labels:
         tier: critical
     sinks: [opsgenie, mail]
+
+  # By the time of day. hours takes records from the listed parts of the
+  # week, excludeHours records from any other time: here, whatever crashes
+  # in the payments namespaces outside office hours also raises an alert. An
+  # entry is days (Mon-Fri, or Sat,Sun), a time of day (22:00-06:00) or both.
+  - name: payments-after-hours
+    match:
+      kinds: [crash]
+      namespaces: [payments, billing-*]
+      excludeHours: ["Mon-Fri 09:00-17:00"]
+    sinks: [opsgenie]
+  # A summary mailbox that is only read at work.
+  - name: office
+    match:
+      hours: ["Mon-Fri 09:00-17:00"]
+    sinks: [mail]
 
 # What jeblog reports about itself. These reports do not go through the
 # routes; they go to the sinks named here, or only to the log when there

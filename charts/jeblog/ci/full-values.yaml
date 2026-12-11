@@ -4,10 +4,16 @@ image:
   tag: "1.10"
 config:
   cluster: ci
+  timezone: Europe/Warsaw
   sinks:
     - name: stdout
       type: stdout
     - name: slack-ops
+      type: slack
+      slack:
+        token: ${SLACK_TOKEN}
+        channel: "#ops-alerts"
+    - name: slack-hook
       type: slack
       slack:
         webhookURL: ${SLACK_WEBHOOK_OPS}
@@ -38,7 +44,8 @@ config:
     - name: oom
       match:
         reasons: [OOMKilled]
-      sinks: [oncall]
+        excludeHours: ["Mon-Fri 09:00-17:00"]
+      sinks: [oncall, slack-hook]
   lifecycle:
     sinks: [slack-ops, stdout]
     debug: true

@@ -21,17 +21,18 @@ type Decision struct {
 type Router struct {
 	ignore []config.Match
 	routes []config.Route
+	loc    *time.Location
 }
 
 // New returns a router for a validated configuration.
 func New(cfg *config.Config) *Router {
-	return &Router{ignore: cfg.Ignore, routes: cfg.Routes}
+	return &Router{ignore: cfg.Ignore, routes: cfg.Routes, loc: cfg.Location()}
 }
 
 // Ignored reports whether the record matches one of the ignore entries.
 func (r *Router) Ignored(rec *model.Record) bool {
 	for _, m := range r.ignore {
-		if Matches(m, rec) {
+		if Matches(m, rec, r.loc) {
 			return true
 		}
 	}
@@ -43,7 +44,7 @@ func (r *Router) Ignored(rec *model.Record) bool {
 func (r *Router) Route(rec *model.Record) []Decision {
 	var out []Decision
 	for _, rt := range r.routes {
-		if !Matches(rt.Match, rec) {
+		if !Matches(rt.Match, rec, r.loc) {
 			continue
 		}
 		out = append(out, Decision{Route: rt.Name, Sinks: rt.Sinks, Throttle: rt.Throttle.D()})
@@ -55,7 +56,8 @@ func (r *Router) Route(rec *model.Record) []Decision {
 }
 
 // Matches reports whether the record satisfies every condition that is set.
-func Matches(m config.Match, rec *model.Record) bool {
+// Hours are read in loc.
+func Matches(m config.Match, rec *model.Record, loc *time.Location) bool {
 	if len(m.Kinds) > 0 && !equalsAny(m.Kinds, string(rec.Kind)) {
 		return false
 	}
@@ -95,7 +97,27 @@ func Matches(m config.Match, rec *model.Record) bool {
 			return false
 		}
 	}
+	if len(m.Hours)+len(m.ExcludeHours) > 0 {
+		// The time of the record, like the age of the pod above: what
+		// happened at night is a night-time record, whenever it is delivered.
+		at := rec.Time.In(loc)
+		if len(m.Hours) > 0 && !during(m.Hours, at) {
+			return false
+		}
+		if during(m.ExcludeHours, at) {
+			return false
+		}
+	}
 	return true
+}
+
+func during(hours []config.Hours, at time.Time) bool {
+	for _, h := range hours {
+		if h.Contains(at) {
+			return true
+		}
+	}
+	return false
 }
 
 func equalsAny(list []string, v string) bool {

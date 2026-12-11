@@ -29,8 +29,8 @@ const (
 	colorStarted = "#2e7d32"
 )
 
-// Slack posts records to a Slack channel, through an incoming webhook or
-// through chat.postMessage with a bot token.
+// Slack posts records to a Slack channel, through chat.postMessage with a bot
+// token or through an incoming webhook.
 type Slack struct {
 	cfg     config.Slack
 	client  *http.Client

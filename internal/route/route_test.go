@@ -53,7 +53,7 @@ func TestMatches(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := Matches(tc.match, tc.rec); got != tc.want {
+			if got := Matches(tc.match, tc.rec, time.UTC); got != tc.want {
 				t.Errorf("Matches = %v, want %v", got, tc.want)
 			}
 		})
@@ -85,10 +85,78 @@ func TestMatchesPodYoungerThan(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := Matches(young, tc.rec); got != tc.want {
+			if got := Matches(young, tc.rec, time.UTC); got != tc.want {
 				t.Errorf("Matches = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// Hours go by the time of the record in the time zone of the configuration.
+func TestMatchesHours(t *testing.T) {
+	warsaw, err := time.LoadLocation("Europe/Warsaw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hours := func(list ...string) []config.Hours {
+		var out []config.Hours
+		for _, s := range list {
+			h, err := config.ParseHours(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, h)
+		}
+		return out
+	}
+	office := hours("Mon-Fri 09:00-17:00")
+	// Thursday 2026-12-10, 16:30 UTC: half past five in the evening in Warsaw.
+	evening := crash("shop", "Deployment/checkout", "app", "OOMKilled")
+	evening.Time = time.Date(2026, 12, 10, 16, 30, 0, 0, time.UTC)
+	// The same day at 11:00 UTC: noon in Warsaw.
+	noon := crash("shop", "Deployment/checkout", "app", "OOMKilled")
+	noon.Time = time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
+	// Saturday noon.
+	weekend := crash("shop", "Deployment/checkout", "app", "OOMKilled")
+	weekend.Time = time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name  string
+		match config.Match
+		rec   *model.Record
+		loc   *time.Location
+		want  bool
+	}{
+		{"in office hours", config.Match{Hours: office}, noon, warsaw, true},
+		{"after office hours", config.Match{Hours: office}, evening, warsaw, false},
+		{"the same moment is in office hours in UTC", config.Match{Hours: office}, evening, time.UTC, true},
+		{"weekend", config.Match{Hours: office}, weekend, warsaw, false},
+		{"any of the hours", config.Match{Hours: hours("Mon-Fri 09:00-17:00", "Sat")}, weekend, warsaw, true},
+		{"outside office hours", config.Match{ExcludeHours: office}, evening, warsaw, true},
+		{"outside office hours, weekend", config.Match{ExcludeHours: office}, weekend, warsaw, true},
+		{"not outside office hours", config.Match{ExcludeHours: office}, noon, warsaw, false},
+		{"both", config.Match{Hours: hours("Mon-Fri"), ExcludeHours: office}, evening, warsaw, true},
+		{"both, excluded", config.Match{Hours: hours("Mon-Fri"), ExcludeHours: office}, noon, warsaw, false},
+		{"other conditions still count", config.Match{ExcludeHours: office, Reasons: []string{"Error"}}, evening, warsaw, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Matches(tc.match, tc.rec, tc.loc); got != tc.want {
+				t.Errorf("Matches = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// The router reads the time zone from the configuration.
+	r := New(&config.Config{Timezone: "Europe/Warsaw", Routes: []config.Route{
+		{Name: "night", Match: config.Match{ExcludeHours: office}, Sinks: []string{"pager"}},
+		{Name: "always", Sinks: []string{"chat"}},
+	}})
+	if got := r.Route(evening); len(got) != 2 || got[0].Route != "night" {
+		t.Errorf("evening routes = %+v, want night and always", got)
+	}
+	if got := r.Route(noon); len(got) != 1 || got[0].Route != "always" {
+		t.Errorf("noon routes = %+v, want always only", got)
 	}
 }
 

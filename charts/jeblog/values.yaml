@@ -28,6 +28,10 @@ config:
   # Name of the cluster, shown in every message.
   cluster: ""
 
+  # The time zone that hours and excludeHours of a match are written in,
+  # e.g. Europe/Warsaw. UTC when empty.
+  timezone: ""
+
   # How far back to look after a start. Older crashes and events are ignored.
   maxAge: 10m
 
@@ -60,10 +64,12 @@ config:
   sinks:
     - name: stdout
       type: stdout
+    # The bot token of a Slack app; one sink for each channel.
     # - name: slack-ops
     #   type: slack
     #   slack:
-    #     webhookURL: ${SLACK_WEBHOOK_OPS}
+    #     token: ${SLACK_TOKEN}
+    #     channel: "#ops-alerts"
     # - name: slack-shop
     #   type: slack
     #   slack:
@@ -88,6 +94,14 @@ config:
   routes:
     - name: everything
       sinks: [stdout]
+    # Outside office hours a crash of the checkout also raises an alert. It
+    # stands before the route that stops, or it would never be reached.
+    # - name: checkout-after-hours
+    #   match:
+    #     kinds: [crash]
+    #     workloads: ["*/checkout"]
+    #     excludeHours: ["Mon-Fri 09:00-17:00"]
+    #   sinks: [opsgenie-p1]
     # - name: checkout
     #   match:
     #     namespaces: [shop]
@@ -134,7 +148,7 @@ secret:
   # file. Each has to be a string; put numbers and words like true in
   # quotes, or they would not arrive as they are written.
   values: {}
-  #   SLACK_WEBHOOK_OPS: https://hooks.slack.com/services/...
+  #   SLACK_TOKEN: xoxb-...
   #   SMTP_PASSWORD: "48151623"
 
 # Plain environment variables, also usable as ${NAME} in the configuration.

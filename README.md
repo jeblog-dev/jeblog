@@ -65,11 +65,13 @@ config:
     - name: slack-ops
       type: slack
       slack:
-        webhookURL: ${SLACK_WEBHOOK_OPS}
+        token: ${SLACK_TOKEN}
+        channel: "#ops-alerts"
     - name: slack-shop
       type: slack
       slack:
-        webhookURL: ${SLACK_WEBHOOK_SHOP}
+        token: ${SLACK_TOKEN}
+        channel: "#shop-alerts"
   routes:
     - name: everything
       sinks: [stdout]
@@ -92,8 +94,7 @@ Every key of the Secret becomes an environment variable:
 
 ```sh
 kubectl create secret generic jeblog-env-vars --namespace jeblog \
-  --from-literal=SLACK_WEBHOOK_OPS=https://hooks.slack.com/services/... \
-  --from-literal=SLACK_WEBHOOK_SHOP=https://hooks.slack.com/services/...
+  --from-literal=SLACK_TOKEN=xoxb-...
 ```
 
 There are three ways to provide the variables:
@@ -118,13 +119,18 @@ character. jeblog refuses to start when a referenced variable is missing.
 | Type | Delivers to | Needs |
 | --- | --- | --- |
 | `stdout` | Standard output, one JSON object per line. For Loki, Elasticsearch and other log pipelines. | Nothing. |
-| `slack` | A Slack channel. | `webhookURL`, or `token` and `channel`. |
+| `slack` | A Slack channel. | `token` of a Slack app and `channel`; or a `webhookURL`. |
 | `email` | Mailboxes, through an SMTP server. | `host`, `from`, `to`; usually `username` and `password`. |
 | `opsgenie` | Opsgenie alerts. | `apiKey` of an API integration; `region: eu` for the EU instance. |
 | `jsm` | Jira Service Management Operations alerts. | `apiKey` of an API integration. |
 
 Notes:
 
+- **Slack** is meant to be used with the bot token (`xoxb-...`) of a Slack
+  app that has the `chat:write` scope and has been added to the channel. One
+  token serves any number of channels, each a sink of its own. An incoming
+  webhook (`webhookURL`) works too, but it posts to the one channel it was
+  created for, so every channel needs its own.
 - **Slack** shows the last 30 log lines by default (`logLines`). Slack limits
   a block of text to 3000 characters; when the logs do not fit, the end is
   kept.
@@ -170,7 +176,7 @@ when any of its entries does. Entries of `namespaces`, `excludeNamespaces`,
 `workloads`, `pods`, `containers` and `reasons` are globs, where `*` matches
 anything except `/`. `kinds` and `eventTypes` take fixed values. None of
 these is case-sensitive; `labels` are matched exactly. `podYoungerThan` is a
-duration.
+duration; `hours` and `excludeHours` are described [below](#by-the-time-of-day).
 
 | Condition | Example | Matches |
 | --- | --- | --- |
@@ -184,9 +190,104 @@ duration.
 | `eventTypes` | `[Warning]` | The type of an event. |
 | `labels` | `{tier: critical}` | Labels of the pod, exact match. |
 | `podYoungerThan` | `5m` | Records about a pod that got to its node less than this long before. |
+| `hours` | `["Mon-Fri 09:00-17:00"]` | Records from these parts of the week. |
+| `excludeHours` | `["Mon-Fri 09:00-17:00"]` | Records from any other time. |
 
 The top-level `ignore` list takes the same conditions and drops every record
 that matches one of its entries.
+
+#### A channel per application or team
+
+A sink is one destination, so a Slack channel is a sink. Name one for each
+channel, all with the same token, and let the routes choose:
+
+```yaml
+sinks:
+  - name: slack-checkout
+    type: slack
+    slack: {token: "${SLACK_TOKEN}", channel: "#checkout-alerts"}
+  - name: slack-payments
+    type: slack
+    slack: {token: "${SLACK_TOKEN}", channel: "#team-payments"}
+  - name: slack-ops
+    type: slack
+    slack: {token: "${SLACK_TOKEN}", channel: "#ops-alerts"}
+
+routes:
+  # One application.
+  - name: checkout
+    match:
+      workloads: ["*/checkout"]
+    sinks: [slack-checkout]
+    stop: true
+  # A group of them: by namespace, or by a label of their pods.
+  - name: payments
+    match:
+      namespaces: [payments, billing-*]
+    sinks: [slack-payments]
+    stop: true
+  - name: payments-by-label
+    match:
+      labels: {team: payments}
+    sinks: [slack-payments]
+    stop: true
+  # Everything else.
+  - name: rest
+    sinks: [slack-ops]
+```
+
+`stop` keeps a record that found its channel out of the routes below;
+without it the record goes to `#ops-alerts` as well. The app behind the token
+has to be a member of every channel it posts to.
+
+#### By the time of day
+
+`hours` and `excludeHours` let the same record go to different places at
+different times. Here a crash of the checkout always goes to its channel,
+and outside office hours it raises a P1 alert as well:
+
+```yaml
+timezone: Europe/Warsaw
+
+sinks:
+  - name: slack-checkout
+    type: slack
+    slack: {token: "${SLACK_TOKEN}", channel: "#checkout-alerts"}
+  - name: opsgenie-p1
+    type: opsgenie
+    opsgenie: {apiKey: "${OPSGENIE_API_KEY}", priority: P1}
+
+routes:
+  - name: checkout-after-hours
+    match:
+      kinds: [crash]
+      workloads: ["*/checkout"]
+      excludeHours: ["Mon-Fri 09:00-17:00"]
+    sinks: [opsgenie-p1]
+  - name: checkout
+    match:
+      workloads: ["*/checkout"]
+    sinks: [slack-checkout]
+    stop: true
+```
+
+The route for the alert comes first and does not `stop`, so the record goes
+on to the channel. The priority belongs to the sink: for another priority,
+name another sink with the same key.
+
+An entry is days, a time of day, or both:
+
+| Entry | Means |
+| --- | --- |
+| `Mon-Fri 09:00-17:00` | Monday to Friday, from 9:00 up to 17:00. |
+| `Sat,Sun` | The whole of Saturday and Sunday. |
+| `22:00-06:00` | Every night. A time of day that ends before it starts runs past midnight. |
+| `Fri 22:00-06:00` | The night from Friday to Saturday: a night belongs to the day it starts on. |
+
+The times are those of `timezone`, an IANA name such as `Europe/Warsaw`, and
+UTC when it is not set; daylight saving time is followed. What counts is when
+the crash or the event happened, not when it is delivered. Public holidays
+are not known to jeblog.
 
 #### A node that starts
 

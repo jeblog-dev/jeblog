@@ -487,6 +487,10 @@ func TestExampleShowsEveryOption(t *testing.T) {
 // options lists the keys of t and of everything below it as "Type.key", and
 // marks those that node, the same place in a parsed file, has.
 func options(t reflect.Type, node any, shown map[string]bool) {
+	// A type that decodes itself is a value, not a group of options.
+	if reflect.PointerTo(t).Implements(reflect.TypeFor[json.Unmarshaler]()) {
+		return
+	}
 	switch t.Kind() {
 	case reflect.Pointer:
 		options(t.Elem(), node, shown)

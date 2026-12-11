@@ -50,6 +50,9 @@ type Config struct {
 	// Cluster is a free-form name added to every record, so that messages from
 	// several clusters can share a channel.
 	Cluster string `json:"cluster"`
+	// Timezone is the IANA name of the time zone that the hours of a match
+	// are written in, e.g. Europe/Warsaw. Empty means UTC.
+	Timezone string `json:"timezone"`
 	// MaxAge is how far back jeblog looks. Crashes and events older than this
 	// are ignored, which bounds the catch-up done after a restart.
 	MaxAge  Duration `json:"maxAge"`
@@ -181,7 +184,7 @@ type Responder struct {
 	Username string `json:"username,omitempty"`
 }
 
-// Slack configures a Slack sink. Set either WebhookURL, or Token and Channel.
+// Slack configures a Slack sink. Set Token and Channel, or else WebhookURL.
 type Slack struct {
 	WebhookURL string `json:"webhookURL"`
 	Token      string `json:"token"`
@@ -220,13 +223,26 @@ type Match struct {
 	// PodYoungerThan matches records about a pod that got to its node less
 	// than this long before the record's time.
 	PodYoungerThan Duration `json:"podYoungerThan"`
+	// Hours matches records from these parts of the week; ExcludeHours
+	// matches records from any other time. Both go by the time of the record
+	// in the configured time zone.
+	Hours        []Hours `json:"hours"`
+	ExcludeHours []Hours `json:"excludeHours"`
+}
+
+// Location returns the time zone that the hours of a match are written in.
+func (c *Config) Location() *time.Location {
+	if loc, err := time.LoadLocation(c.Timezone); err == nil {
+		return loc
+	}
+	return time.UTC
 }
 
 // IsZero reports whether the match has no conditions, and so matches everything.
 func (m Match) IsZero() bool {
 	return len(m.Kinds)+len(m.Namespaces)+len(m.ExcludeNamespaces)+len(m.Workloads)+
 		len(m.Pods)+len(m.Containers)+len(m.Reasons)+len(m.EventTypes)+len(m.Labels) == 0 &&
-		m.PodYoungerThan == 0
+		m.PodYoungerThan == 0 && len(m.Hours)+len(m.ExcludeHours) == 0
 }
 
 // Sink types.
@@ -351,6 +367,9 @@ func (c *Config) Validate() error {
 	var errs []error
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
 
+	if _, err := time.LoadLocation(c.Timezone); err != nil {
+		fail("timezone: unknown time zone %q, want a name such as Europe/Warsaw or UTC", c.Timezone)
+	}
 	if c.MaxAge.D() <= 0 {
 		fail("maxAge must be positive")
 	}
@@ -495,7 +514,7 @@ func (s *Slack) validate() error {
 	var errs []error
 	switch {
 	case s.WebhookURL == "" && s.Token == "":
-		errs = append(errs, errors.New("set slack.webhookURL, or slack.token and slack.channel"))
+		errs = append(errs, errors.New("set slack.token and slack.channel, or slack.webhookURL"))
 	case s.WebhookURL != "" && s.Token != "":
 		errs = append(errs, errors.New("set only one of slack.webhookURL and slack.token"))
 	case s.Token != "" && s.Channel == "":
