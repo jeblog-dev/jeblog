@@ -1,0 +1,248 @@
+---
+# Makes a release on request: Actions -> Release -> Run workflow.
+#
+# The version is optional. Left empty it is worked out from the tags
+# (hack/version.sh): the last release with one added to the patch number, or
+# the version of the release candidates when there are some waiting. Choose a
+# bump for a new minor or major, tick "release candidate" for X.Y.Z-rc.N, or
+# type the version when none of that fits. A typed version is X.Y.Z or
+# X.Y.Z-rc.N as well: development builds would not sort after an alpha or a
+# beta.
+#
+# A release is the image X.Y.Z, the tag vX.Y.Z and a GitHub release. A full
+# release also moves the image tags X.Y, X (from 1.0.0 on) and latest, each
+# only when it is the newest release of that line (hack/version.sh moving):
+# 1.2.4 made after 1.3.0 moves 1.2 and nothing else, and does not become
+# GitHub's latest release. A release candidate moves nothing.
+#
+# The order is: test and build, push the image X.Y.Z, create the tag and the
+# release, move the other image tags. When a run fails on the way, "Re-run
+# failed jobs" goes on where it stopped. A new run works as well as long as
+# the tag does not exist, and builds nothing a second time. On another commit
+# it is refused when the image X.Y.Z is in the registry already
+# (hack/image.sh released): a release is never rebuilt, so that version is
+# spent and the next one has to be typed.
+#
+# The Helm chart is not part of a release. It has its own version and is
+# published by ci.yaml when it changes. To make the chart install a release by
+# default, set appVersion in charts/jeblog/Chart.yaml.
+#
+# Nothing is tagged that does not pass the tests and build. "Dry run" does
+# everything but the publishing, which is how to try it the first time.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, e.g. 1.2.0 or 1.3.0-rc.1 (empty: worked out from the tags)"
+        required: false
+        type: string
+      bump:
+        description: "Without a version: what to bump (auto: finish the release candidates, else patch)"
+        required: false
+        default: auto
+        type: choice
+        options: [auto, patch, minor, major]
+      rc:
+        description: "Without a version: make it a release candidate (X.Y.Z-rc.N)"
+        required: false
+        default: false
+        type: boolean
+      notes:
+        description: "A line or two for the release notes (optional)"
+        required: false
+        type: string
+      dry_run:
+        description: "Build and test, but do not publish anything"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      moving: ${{ steps.version.outputs.moving }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the version is counted from the tags
+
+      # Inputs go through the environment, never into a script through ${{ }}:
+      # what someone types into the dispatch form would otherwise be pasted
+      # into the shell.
+      - name: Work out the version
+        id: version
+        env:
+          GIVEN: ${{ inputs.version }}
+          BUMP: ${{ inputs.bump }}
+          RC: ${{ inputs.rc }}
+        run: |
+          set -eu
+          if [ -n "$GIVEN" ]; then
+            set -- check "$GIVEN"
+          elif [ "$RC" = "true" ]; then
+            set -- release "$BUMP" rc
+          else
+            set -- release "$BUMP"
+          fi
+          version=$(hack/version.sh "$@") || {
+            echo "::error::There is no version to release; hack/version.sh says why in the log of this step."
+            exit 1
+          }
+          moving=$(hack/version.sh moving "$version")
+          case "$version" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "moving=$moving" >> "$GITHUB_OUTPUT"
+          {
+            echo "Releasing **v$version** from \`${GITHUB_SHA::7}\`."
+            echo "Image tags that move with it: ${moving:-none}."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: hack/version_test.sh
+      - run: hack/image_test.sh
+
+  image:
+    runs-on: ubuntu-latest
+    needs: [version, test]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          # The version and nothing else: the tags that follow releases are
+          # moved by the publish job, once the release exists.
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ needs.version.outputs.version }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+      - uses: docker/login-action@v4
+        if: ${{ !inputs.dry_run }}
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The tag is created last, so an earlier run that failed after this job
+      # has left the image behind. From this commit: there is nothing to
+      # build. From another commit: the step fails.
+      - name: Look for the version in the registry
+        id: registry
+        if: ${{ !inputs.dry_run }}
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -eu
+          released=$(hack/image.sh released "ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION")
+          echo "released=$released" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v7
+        if: steps.registry.outputs.released != 'true'
+        with:
+          context: .
+          push: ${{ !inputs.dry_run }}
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ needs.version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+
+  # Creating the release creates the tag, on the commit that was built. The
+  # image tags that follow releases move after that, so a release that fails
+  # here has not touched what people run.
+  publish:
+    runs-on: ubuntu-latest
+    needs: [version, image]
+    permissions:
+      contents: write
+      packages: write # the image tags are moved in the registry
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      MOVING: ${{ needs.version.outputs.moving }}
+      NOTES: ${{ inputs.notes }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Publish the release
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -eu
+          # This job may be run a second time, after the step below failed.
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "The release v$VERSION exists already."
+            exit 0
+          fi
+          {
+            if [ -n "$NOTES" ]; then
+              printf '%s\n\n' "$NOTES"
+            fi
+            printf 'Image: `ghcr.io/%s:%s`\n\n' "${GITHUB_REPOSITORY,,}" "$VERSION"
+            printf 'To run it with the Helm chart:\n\n'
+            printf '```sh\nhelm upgrade jeblog jeblog/jeblog --namespace jeblog --reuse-values --set image.tag=%s\n```\n' "$VERSION"
+          } > release-notes.md
+          # GitHub's latest release is the one the image tag latest points at.
+          case " $MOVING " in
+            *" latest "*) flags=(--latest) ;;
+            *) flags=(--latest=false) ;;
+          esac
+          if [ "$PRERELEASE" = "true" ]; then flags=(--prerelease --latest=false); fi
+          gh release create "v$VERSION" \
+            --target "$GITHUB_SHA" \
+            --title "jeblog $VERSION" \
+            --notes-file release-notes.md \
+            --generate-notes \
+            "${flags[@]}"
+
+      - uses: docker/setup-buildx-action@v4
+        if: ${{ !inputs.dry_run && needs.version.outputs.moving != '' }}
+      - uses: docker/login-action@v4
+        if: ${{ !inputs.dry_run && needs.version.outputs.moving != '' }}
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Move the image tags
+        if: ${{ !inputs.dry_run && needs.version.outputs.moving != '' }}
+        run: |
+          set -eu
+          # MOVING is a list of tags such as "1.2 1 latest", split on purpose.
+          # shellcheck disable=SC2086
+          hack/image.sh tag "ghcr.io/${GITHUB_REPOSITORY,,}" "$VERSION" $MOVING
+
+      - name: What a dry run would have done
+        if: ${{ inputs.dry_run }}
+        run: |
+          set -eu
+          {
+            echo "Tests pass and the image builds; v$VERSION would be tagged on ${GITHUB_SHA::7} and released."
+            echo "Image tags that would move: ${MOVING:-none}."
+          } | tee -a "$GITHUB_STEP_SUMMARY"

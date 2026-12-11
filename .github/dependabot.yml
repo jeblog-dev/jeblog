@@ -1,0 +1,25 @@
+# Keeps the dependencies current: Go modules, the actions the workflows use,
+# and the base images of the Dockerfile. One grouped pull request a week per
+# ecosystem, so that updates are reviewed rather than ignored.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      kubernetes:
+        patterns: ["k8s.io/*", "sigs.k8s.io/*"]
+      other:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

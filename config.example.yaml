@@ -1,0 +1,200 @@
+# An annotated jeblog configuration. Everything is optional: an empty file
+# collects crashes and Warning events and writes them to stdout.
+#
+# ${NAME} in a string value is replaced by the environment variable NAME.
+# Use it for everything secret. jeblog refuses to start when a referenced
+# variable is not set.
+
+# Shown in every message, so that several clusters can share a channel.
+cluster: production
+
+# How far back jeblog looks when it starts. Crashes and events older than
+# this are ignored.
+maxAge: 10m
+
+crashes:
+  enabled: true
+  # Log lines collected from a crashed container.
+  tailLines: 100
+  # Upper bound for the collected logs; the end is kept.
+  limitBytes: 65536
+  # Also report containers that exit with code 0.
+  includeCleanExits: false
+  # Also report containers that Kubernetes stopped on purpose: in a pod that
+  # was evicted or preempted or whose node shut down, and sidecars stopped
+  # because their pod had finished. These are part of running a cluster, not
+  # crashes; turn it on to see them while looking into a problem.
+  includeDisruptions: false
+
+events:
+  enabled: true
+  # Warning, Normal or both.
+  types: [Warning]
+
+# Records that match any of these are dropped before anything else happens.
+# The conditions are the same as in routes[].match.
+ignore:
+  - kinds: [event]
+    reasons: [FailedScheduling]
+    namespaces: [batch-*]
+  # Failed probes of one sidecar.
+  - eventTypes: [Warning]
+    reasons: [Unhealthy]
+    pods: [checkout-*]
+    containers: [istio-proxy]
+
+sinks:
+  # One JSON object per line on stdout, for Loki, Elasticsearch and the like.
+  - name: stdout
+    type: stdout
+
+  # Slack through an incoming webhook: one webhook, one channel.
+  - name: slack-ops
+    type: slack
+    slack:
+      webhookURL: ${SLACK_WEBHOOK_OPS}
+      # Log lines shown in a message (default 30; Slack caps a block at 3000 characters).
+      logLines: 30
+
+  # Slack through a bot token: one token, any channel the bot is in.
+  - name: slack-shop
+    type: slack
+    slack:
+      token: ${SLACK_TOKEN}
+      channel: "#shop-alerts"
+      # Address of chat.postMessage, when Slack is reached through a proxy.
+      # apiURL: https://slack.com/api/chat.postMessage
+
+  - name: mail
+    type: email
+    email:
+      # A name or an IP address; the port has its own key.
+      host: smtp.example.com
+      # Defaults to 587, or to 465 with tls: tls.
+      port: 587
+      # starttls (default), tls (TLS from the first byte) or none.
+      tls: starttls
+      # Leave both out for a relay that asks for no login. A password is
+      # never sent without encryption, so they cannot be combined with
+      # tls: none, unless the host is localhost.
+      username: jeblog@example.com
+      password: ${SMTP_PASSWORD}
+      from: jeblog <jeblog@example.com>
+      # A recipient the server refuses is logged; the others get the message.
+      to: [ops@example.com, On Call <oncall@example.com>]
+      # Log lines put in a message (default 100).
+      logLines: 100
+
+  # Opsgenie. Repeated crashes of the same container update one open alert
+  # instead of opening a new one each time.
+  - name: opsgenie
+    type: opsgenie
+    opsgenie:
+      apiKey: ${OPSGENIE_API_KEY}
+      region: eu # us (default) or eu
+      priority: P2 # P1 to P5, default P3
+      tags: [kubernetes]
+      # Who is notified: a team, user, escalation or schedule, given by name,
+      # by id or, for a user, by username. Without responders the routing
+      # rules of the integration decide.
+      responders:
+        - type: team
+          name: platform
+        - type: schedule
+          id: 00000000-0000-4000-8000-000000000000
+        - type: user
+          username: oncall@example.com
+      # Log lines put in the description of an alert (default 50).
+      logLines: 50
+      # Address of the alert API, when it is reached through a proxy.
+      # apiURL: https://api.eu.opsgenie.com/v2/alerts
+
+  # Jira Service Management Operations, the successor of Opsgenie. Same
+  # options, minus region; the key is that of an API integration.
+  - name: jsm
+    type: jsm
+    jsm:
+      apiKey: ${JSM_API_KEY}
+      # apiURL: https://api.atlassian.com/jsm/ops/integration/v2/alerts
+
+# Routes are evaluated in order and every route that matches delivers. A
+# record that matches several routes still reaches each sink once.
+#
+# match: all the conditions that are set must hold; a condition holds when
+# any of its entries does. Entries of namespaces, excludeNamespaces,
+# workloads, pods, containers and reasons are globs (* matches anything
+# except "/"). kinds and eventTypes take the values below and nothing else.
+# None of these is case-sensitive; labels are.
+#
+#   kinds:             crash, event
+#   namespaces:        shop, team-*
+#   excludeNamespaces: kube-*
+#   workloads:         Deployment/checkout, StatefulSet/*, */checkout
+#   pods:              checkout-*
+#   containers:        app
+#   reasons:           OOMKilled, Error, BackOff, Unhealthy, ...
+#   eventTypes:        Warning, Normal
+#   labels:            pod labels, exact match
+routes:
+  # Keep a record of everything.
+  - name: everything
+    sinks: [stdout]
+
+  # One deployment has its own channel. stop keeps its records out of the
+  # routes below.
+  - name: checkout
+    match:
+      namespaces: [shop]
+      workloads: [Deployment/checkout]
+    sinks: [slack-shop]
+    stop: true
+
+  # Everything else in the namespace.
+  - name: shop
+    match:
+      namespaces: [shop]
+    sinks: [slack-shop]
+
+  # All events to the ops channel, but at most one message in ten minutes
+  # about the same thing (same workload, container and reason).
+  - name: events
+    match:
+      kinds: [event]
+      excludeNamespaces: [shop]
+    sinks: [slack-ops]
+    throttle: 10m
+
+  # Wake somebody up when production runs out of memory.
+  - name: oom
+    match:
+      kinds: [crash]
+      reasons: [OOMKilled]
+      labels:
+        tier: critical
+    sinks: [opsgenie, mail]
+
+# What jeblog reports about itself. These reports do not go through the
+# routes; they go to the sinks named here, or only to the log when there
+# are none.
+lifecycle:
+  # A message when jeblog starts after no replica had been running: a new
+  # installation, or the end of an outage of jeblog. It says for how long
+  # nothing was running and whether anything was missed. A replica that
+  # restarts while another one keeps running is not a start.
+  sinks: [slack-ops]
+  # Also report every replica that starts or is stopped, and every record
+  # taken over from a replica that died while delivering it. For watching the
+  # replicas cover for each other; noisy.
+  debug: false
+
+ha:
+  # How long a replica may hold a record without a sign of life before
+  # another replica takes the record over. Also how long jeblog must have
+  # been silent to count as down. The minimum is 5s.
+  claimTTL: 30s
+  # How long a delivered record is remembered. Must not be shorter than maxAge.
+  retention: 2h
+
+# Address of /metrics, /healthz and /readyz. The Helm chart sets it from
+# metrics.port.
+listen: ":8080"

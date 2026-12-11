@@ -1,0 +1,21 @@
+{{- if .Values.metrics.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "jeblog.fullname" . | quote }}
+  labels:
+    {{- include "jeblog.labels" . | nindent 4 }}
+  {{- with .Values.metrics.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: {{ .Values.metrics.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "jeblog.selectorLabels" . | nindent 4 }}
+{{- end }}

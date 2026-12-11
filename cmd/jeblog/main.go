@@ -1,0 +1,419 @@
+// Command jeblog watches a Kubernetes cluster for crashed containers and
+// events, and delivers them, with the last log lines of each crashed
+// container, to the configured sinks.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
+	apiwatch "k8s.io/apimachinery/pkg/watch"
+	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/flowcontrol"
+
+	"github.com/jeblog-dev/jeblog/internal/claim"
+	"github.com/jeblog-dev/jeblog/internal/config"
+	"github.com/jeblog-dev/jeblog/internal/metrics"
+	"github.com/jeblog-dev/jeblog/internal/model"
+	"github.com/jeblog-dev/jeblog/internal/pipeline"
+	"github.com/jeblog-dev/jeblog/internal/presence"
+	"github.com/jeblog-dev/jeblog/internal/route"
+	"github.com/jeblog-dev/jeblog/internal/sink"
+	"github.com/jeblog-dev/jeblog/internal/watch"
+)
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
+const namespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+
+func main() {
+	var (
+		configPath  = flag.String("config", "/etc/jeblog/config.yaml", "path to the configuration file")
+		kubeconfig  = flag.String("kubeconfig", "", "path to a kubeconfig; empty uses the in-cluster configuration")
+		namespace   = flag.String("namespace", "", "namespace for the coordination leases; defaults to the namespace jeblog runs in")
+		instance    = flag.String("instance", "jeblog", "name of this installation; its replicas share it, and installations that keep their leases in one namespace must differ in it")
+		validate    = flag.Bool("validate", false, "check the configuration file and exit")
+		showVersion = flag.Bool("version", false, "print the version and exit")
+	)
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
+
+	// Diagnostics go to stderr; stdout is reserved for the stdout sink.
+	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	slog.SetDefault(log)
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		log.Error("loading configuration failed", "path", *configPath, "error", err)
+		os.Exit(1)
+	}
+	if *validate {
+		fmt.Fprintln(os.Stderr, "configuration is valid")
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if problems := validation.IsDNS1123Label(*instance); len(problems) > 0 {
+		log.Error("--instance must be a DNS label", "instance", *instance, "problem", strings.Join(problems, "; "))
+		os.Exit(1)
+	}
+	if err := run(ctx, log, cfg, *kubeconfig, *namespace, *instance); err != nil {
+		log.Error("jeblog failed", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, log *slog.Logger, cfg *config.Config, kubeconfig, namespace, instance string) error {
+	restConfig, err := kubeConfig(kubeconfig)
+	if err != nil {
+		return fmt.Errorf("kubernetes configuration: %w", err)
+	}
+	restConfig.UserAgent = "jeblog/" + version
+	// The defaults of client-go, 5 requests a second, are meant for a
+	// controller that reconciles now and then. Here every record costs a few
+	// calls for its claim, and a burst of events must not make the logs of a
+	// crashed container wait until they are gone. One limiter serves all the
+	// calls: claims, log reads and the watches.
+	restConfig.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(50, 100)
+	client, err := newAPI(restConfig)
+	if err != nil {
+		return fmt.Errorf("kubernetes client: %w", err)
+	}
+	if namespace == "" {
+		namespace = ownNamespace()
+	}
+	return serve(ctx, log, cfg, client, namespace, instance, processIdentity(), os.Stdout)
+}
+
+// serve runs one replica of the installation named instance until ctx is cancelled.
+func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client clients,
+	namespace, instance, identity string, stdout io.Writer) error {
+	log.Info("starting", "version", version, "instance", instance, "identity", identity, "leaseNamespace", namespace,
+		"crashes", cfg.Crashes.Enabled, "events", cfg.Events.Enabled, "routes", len(cfg.Routes), "sinks", len(cfg.Sinks))
+
+	sinks, err := sink.Build(cfg, stdout)
+	if err != nil {
+		return err
+	}
+	leases := claim.NewLeases(client.CoordinationV1().Leases(namespace), instance, identity)
+
+	var pipe *pipeline.Pipeline
+	var report *reporter
+	m := metrics.New(version, func() float64 {
+		if pipe == nil {
+			return 0
+		}
+		return pipe.QueueLen()
+	})
+	pipe = pipeline.New(pipeline.Options{
+		Router:    route.New(cfg),
+		Claimer:   leases,
+		Sinks:     sinks,
+		Metrics:   m,
+		Logger:    log,
+		ClaimTTL:  cfg.HA.ClaimTTL.D(),
+		Retention: cfg.HA.Retention.D(),
+		// Longer than maxAge: once an ID is forgotten here, the record is too
+		// old to be picked up again.
+		SeenTTL: cfg.MaxAge.D() + 5*time.Minute,
+		OnTakeover: func(rec *model.Record) {
+			report.takenOver(rec)
+		},
+	})
+	report = newReporter(ctx, cfg, log, pipe, namespace, identity)
+	// Reports may be on their way whichever way the replica stops; give them a moment.
+	defer report.finish(5 * time.Second)
+	submit := func(rec *model.Record, enrich func(context.Context, *model.Record)) {
+		pipe.Submit(ctx, rec, enrich)
+	}
+
+	// Pods are always watched: crashes come from them, and events are
+	// attributed to workloads through them. Managed fields are a large part
+	// of every object and of no use here, so they are dropped from the cache.
+	stripManagedFields := func(obj any) (any, error) {
+		if o, ok := obj.(metav1.Object); ok && o.GetManagedFields() != nil {
+			o.SetManagedFields(nil)
+		}
+		return obj, nil
+	}
+	pods := client.CoreV1().Pods(metav1.NamespaceAll)
+	podInformer, err := newInformer(client, &corev1.Pod{}, stripManagedFields,
+		func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) { return pods.List(ctx, o) },
+		func(ctx context.Context, o metav1.ListOptions) (apiwatch.Interface, error) { return pods.Watch(ctx, o) })
+	if err != nil {
+		return err
+	}
+	podLister := corelisters.NewPodLister(podInformer.GetIndexer())
+	synced := []cache.InformerSynced{podInformer.HasSynced}
+
+	if cfg.Crashes.Enabled {
+		crashes := &watch.Crashes{
+			Cluster:    cfg.Cluster,
+			Config:     cfg.Crashes,
+			MaxAge:     cfg.MaxAge.D(),
+			Client:     client.CoreV1(),
+			Pods:       podLister,
+			Submit:     submit,
+			Logger:     log,
+			OnLogError: m.LogErrors.Inc,
+		}
+		if _, err := podInformer.AddEventHandler(crashes.Handler()); err != nil {
+			return err
+		}
+	}
+
+	var eventInformer cache.SharedIndexInformer
+	if cfg.Events.Enabled {
+		events := &watch.Events{
+			Cluster: cfg.Cluster,
+			Config:  cfg.Events,
+			MaxAge:  cfg.MaxAge.D(),
+			Pods:    podLister,
+			Submit:  submit,
+		}
+		selector := events.FieldSelector()
+		all := client.CoreV1().Events(metav1.NamespaceAll)
+		eventInformer, err = newInformer(client, &corev1.Event{}, stripManagedFields,
+			func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
+				o.FieldSelector = selector
+				return all.List(ctx, o)
+			},
+			func(ctx context.Context, o metav1.ListOptions) (apiwatch.Interface, error) {
+				o.FieldSelector = selector
+				return all.Watch(ctx, o)
+			})
+		if err != nil {
+			return err
+		}
+		if _, err := eventInformer.AddEventHandler(events.Handler()); err != nil {
+			return err
+		}
+		synced = append(synced, eventInformer.HasSynced)
+	}
+
+	var ready atomic.Bool
+	server := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           httpHandler(m, &ready),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.ListenAndServe() }()
+
+	pipeDone := make(chan struct{})
+	go func() { defer close(pipeDone); pipe.Run(ctx) }()
+
+	// Start pods first and wait for them, so that the first events already
+	// find their pods in the cache.
+	go podInformer.RunWithContext(ctx)
+	if !cache.WaitForCacheSync(ctx.Done(), podInformer.HasSynced) {
+		return shutdown(ctx, log, server, pipeDone, errors.New("the pod cache did not sync"))
+	}
+	if eventInformer != nil {
+		go eventInformer.RunWithContext(ctx)
+	}
+	if !cache.WaitForCacheSync(ctx.Done(), synced...) {
+		return shutdown(ctx, log, server, pipeDone, errors.New("the caches did not sync"))
+	}
+	ready.Store(true)
+	log.Info("watching")
+
+	go sweep(ctx, log, leases)
+	go announce(ctx, log, report,
+		presence.New(client.CoordinationV1().Leases(namespace), instance, identity, cfg.HA.ClaimTTL.D()))
+
+	select {
+	case <-ctx.Done():
+		report.stopping()
+		return shutdown(ctx, log, server, pipeDone, nil)
+	case err := <-serverErr:
+		return shutdown(ctx, log, server, pipeDone, fmt.Errorf("http server: %w", err))
+	}
+}
+
+func shutdown(ctx context.Context, log *slog.Logger, server *http.Server, pipeDone <-chan struct{}, cause error) error {
+	if cause != nil && ctx.Err() != nil {
+		// Interrupted while starting up; that is not a failure.
+		cause = nil
+	}
+	log.Info("shutting down")
+	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = server.Shutdown(stopCtx)
+	if ctx.Err() != nil {
+		<-pipeDone
+	}
+	return cause
+}
+
+// clients is the part of the Kubernetes API jeblog talks to. The full
+// clientset would do, and brings the clients of fifty API groups with it.
+type clients interface {
+	CoreV1() corev1client.CoreV1Interface
+	CoordinationV1() coordinationv1client.CoordinationV1Interface
+}
+
+type api struct {
+	core         *corev1client.CoreV1Client
+	coordination *coordinationv1client.CoordinationV1Client
+}
+
+func (a *api) CoreV1() corev1client.CoreV1Interface { return a.core }
+func (a *api) CoordinationV1() coordinationv1client.CoordinationV1Interface {
+	return a.coordination
+}
+
+// newAPI builds the clients on one connection pool. They also share the rate
+// limiter, which the configuration carries.
+func newAPI(cfg *rest.Config) (*api, error) {
+	httpClient, err := rest.HTTPClientFor(cfg)
+	if err != nil {
+		return nil, err
+	}
+	core, err := corev1client.NewForConfigAndClient(cfg, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	coordination, err := coordinationv1client.NewForConfigAndClient(cfg, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	return &api{core: core, coordination: coordination}, nil
+}
+
+type (
+	listFunc  = func(context.Context, metav1.ListOptions) (runtime.Object, error)
+	watchFunc = func(context.Context, metav1.ListOptions) (apiwatch.Interface, error)
+)
+
+// newInformer returns a cache of the objects that list and watch return,
+// indexed by namespace, as the listers expect.
+func newInformer(client any, example runtime.Object, transform cache.TransformFunc, list listFunc, watch watchFunc) (cache.SharedIndexInformer, error) {
+	informer := cache.NewSharedIndexInformerWithOptions(
+		// The client is asked whether it can stream the initial list; the fake one cannot.
+		cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{ListWithContextFunc: list, WatchFuncWithContext: watch}, client),
+		example,
+		cache.SharedIndexInformerOptions{Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}})
+	if err := informer.SetTransform(transform); err != nil {
+		return nil, err
+	}
+	return informer, nil
+}
+
+// announce finds out whether jeblog was already running, reports how this
+// replica came to run, and from then on keeps the heartbeat of the service.
+func announce(ctx context.Context, log *slog.Logger, report *reporter, heartbeat *presence.Heartbeat) {
+	// Finding out takes a while; the outage ended when this replica was up.
+	up := time.Now()
+	start, err := heartbeat.Join(ctx)
+	switch {
+	case ctx.Err() != nil:
+		return
+	case err != nil:
+		log.Warn("could not tell whether jeblog was already running; its start is not reported", "error", err)
+	default:
+		report.started(start, up)
+	}
+	heartbeat.Run(ctx, func(err error) {
+		log.Warn("renewing the heartbeat failed", "error", err)
+	})
+}
+
+// sweep removes expired leases now and then, so that they do not pile up.
+func sweep(ctx context.Context, log *slog.Logger, leases *claim.Leases) {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			n, err := leases.Sweep(ctx, time.Minute)
+			if err != nil && ctx.Err() == nil {
+				log.Warn("removing expired leases failed", "error", err)
+			} else if n > 0 {
+				log.Debug("removed expired leases", "count", n)
+			}
+		}
+	}
+}
+
+func httpHandler(m *metrics.Metrics, ready *atomic.Bool) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(m.Registry, promhttp.HandlerOpts{}))
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintln(w, "ok")
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if !ready.Load() {
+			http.Error(w, "caches are not synced", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, "ok")
+	})
+	return mux
+}
+
+func kubeConfig(path string) (*rest.Config, error) {
+	if path != "" {
+		return clientcmd.BuildConfigFromFlags("", path)
+	}
+	cfg, err := rest.InClusterConfig()
+	if err == nil {
+		return cfg, nil
+	}
+	// Not in a cluster: fall back to the usual kubeconfig lookup, for running locally.
+	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+		clientcmd.NewDefaultClientConfigLoadingRules(), nil).ClientConfig()
+}
+
+func ownNamespace() string {
+	if ns := os.Getenv("POD_NAMESPACE"); ns != "" {
+		return ns
+	}
+	if data, err := os.ReadFile(namespaceFile); err == nil {
+		if ns := strings.TrimSpace(string(data)); ns != "" {
+			return ns
+		}
+	}
+	return corev1.NamespaceDefault
+}
+
+// processIdentity is unique per process, not per pod: after a container
+// restart the new process must not treat the claims of the old one as its own.
+func processIdentity() string {
+	host, _ := os.Hostname()
+	suffix := make([]byte, 4)
+	_, _ = rand.Read(suffix)
+	return host + "_" + hex.EncodeToString(suffix)
+}

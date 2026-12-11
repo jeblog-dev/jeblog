@@ -1,0 +1,192 @@
+package watch
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
+
+	"github.com/jeblog-dev/jeblog/internal/config"
+	"github.com/jeblog-dev/jeblog/internal/model"
+)
+
+// Events turns Kubernetes events into event records.
+type Events struct {
+	Cluster string
+	Config  config.Events
+	MaxAge  time.Duration
+	Pods    corelisters.PodLister
+	Submit  Submit
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+}
+
+// FieldSelector returns a selector that makes the API server send only the
+// configured event types, or "" when it cannot be expressed as one.
+func (e *Events) FieldSelector() string {
+	if len(e.Config.Types) == 1 {
+		return "type=" + e.Config.Types[0]
+	}
+	return ""
+}
+
+// Handler returns the informer event handler that feeds the watcher.
+func (e *Events) Handler() cache.ResourceEventHandler {
+	return cache.ResourceEventHandlerDetailedFuncs{
+		AddFunc: func(obj any, isInInitialList bool) {
+			ev, ok := obj.(*corev1.Event)
+			switch {
+			case !ok:
+			case isInInitialList:
+				e.Observe(ev)
+			default:
+				e.Changed(nil, ev)
+			}
+		},
+		UpdateFunc: func(old, obj any) {
+			if ev, ok := obj.(*corev1.Event); ok {
+				before, _ := old.(*corev1.Event)
+				e.Changed(before, ev)
+			}
+		},
+	}
+}
+
+func (e *Events) now() time.Time {
+	if e.Now != nil {
+		return e.Now()
+	}
+	return time.Now()
+}
+
+// Observe submits a record for an event found when jeblog starts, unless it
+// is of a type that is not collected or older than MaxAge.
+func (e *Events) Observe(ev *corev1.Event) {
+	e.observe(ev, true)
+}
+
+// Changed submits a record for an event that is new, when old is nil, or
+// that occurred again since old. Age plays no part here: an occurrence is
+// news whenever it is processed, also when it has waited for its turn.
+func (e *Events) Changed(old, ev *corev1.Event) {
+	if old != nil {
+		before, was := occurrence(old)
+		count, last := occurrence(ev)
+		if count == before && last.Equal(was) {
+			// Something else about the object changed, not the event.
+			return
+		}
+	}
+	e.observe(ev, false)
+}
+
+// occurrence returns how often the event has occurred and when it last did.
+// An event that repeats is updated in place: its count goes up and its last
+// timestamp moves.
+func occurrence(ev *corev1.Event) (int32, time.Time) {
+	count, last := ev.Count, ev.LastTimestamp.Time
+	if ev.Series != nil {
+		count = max(count, ev.Series.Count)
+		if t := ev.Series.LastObservedTime.Time; t.After(last) {
+			last = t
+		}
+	}
+	if last.IsZero() {
+		last = ev.EventTime.Time
+	}
+	if last.IsZero() {
+		last = ev.CreationTimestamp.Time
+	}
+	return max(count, 1), last
+}
+
+func (e *Events) observe(ev *corev1.Event, startup bool) {
+	wanted := false
+	for _, t := range e.Config.Types {
+		if strings.EqualFold(t, ev.Type) {
+			wanted = true
+			break
+		}
+	}
+	if !wanted {
+		return
+	}
+
+	// Each occurrence gets its own record.
+	count, last := occurrence(ev)
+	if startup && e.now().Sub(last) > e.MaxAge {
+		return
+	}
+
+	obj := ev.InvolvedObject
+	namespace := obj.Namespace
+	if namespace == "" {
+		namespace = ev.Namespace
+	}
+	source := ev.Source.Component
+	if source == "" {
+		source = ev.ReportingController
+	}
+	first := ev.FirstTimestamp.Time
+	if first.IsZero() {
+		first = ev.EventTime.Time
+	}
+
+	rec := &model.Record{
+		ID:        fmt.Sprintf("event/%s/%d", ev.UID, count),
+		Kind:      model.KindEvent,
+		Time:      last,
+		Cluster:   e.Cluster,
+		Namespace: namespace,
+		Reason:    ev.Reason,
+		Message:   ev.Message,
+		Event: &model.Event{
+			Type:      ev.Type,
+			Object:    obj.Kind + "/" + obj.Name,
+			Count:     count,
+			Source:    source,
+			FirstSeen: first,
+		},
+	}
+
+	switch obj.Kind {
+	case "Pod":
+		rec.Pod = obj.Name
+		rec.Workload = "Pod/" + obj.Name
+		// Events about a container name it as spec.containers{name}.
+		if _, after, ok := strings.Cut(obj.FieldPath, "{"); ok {
+			rec.Container = strings.TrimSuffix(after, "}")
+		}
+		if e.Pods != nil {
+			if pod, err := e.Pods.Pods(obj.Namespace).Get(obj.Name); err == nil && samePod(pod, obj) {
+				rec.Workload = Workload(pod)
+				rec.Labels = pod.Labels
+				rec.Node = pod.Spec.NodeName
+			}
+		}
+	case "Node":
+		rec.Node = obj.Name
+	default:
+		rec.Workload = obj.Kind + "/" + obj.Name
+	}
+	if rec.Node == "" {
+		rec.Node = ev.Source.Host
+	}
+
+	e.Submit(rec, nil)
+}
+
+// samePod reports whether the event is about this pod, and not about an
+// earlier pod of the same name.
+func samePod(pod *corev1.Pod, obj corev1.ObjectReference) bool {
+	if obj.UID == "" || pod.UID == obj.UID {
+		return true
+	}
+	// The kubelet reports about a static pod under the hash of its manifest,
+	// which the mirror pod carries in annotations.
+	uid := string(obj.UID)
+	return pod.Annotations["kubernetes.io/config.mirror"] == uid || pod.Annotations["kubernetes.io/config.hash"] == uid
+}

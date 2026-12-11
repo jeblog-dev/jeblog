@@ -1,0 +1,33 @@
+# Binaries
+/bin/
+/dist/
+/jeblog
+*.exe
+*.test
+
+# Go
+*.out
+coverage.*
+/vendor/
+go.work
+go.work.sum
+
+# Helm
+charts/*/charts/
+charts/*/Chart.lock
+*.tgz
+
+# Local configuration and secrets
+.env
+.env.*
+*.local.yaml
+*.local.yml
+kubeconfig
+*.kubeconfig
+*.token
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

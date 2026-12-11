@@ -1,0 +1,25 @@
+apiVersion: v2
+name: jeblog
+description: Watches Kubernetes for crashed containers and events, and delivers them with the last log lines to Slack, email, Opsgenie or your log pipeline.
+type: application
+# The chart is versioned on its own, apart from jeblog. Major and minor are
+# set here by hand. The patch number is worked out when the chart is
+# published: it is the number of commits that changed the chart
+# (hack/version.sh chart), so every change of the chart gets a new version
+# and nothing else does.
+version: 0.1.0
+# The version of jeblog this chart installs when image.tag is not set. "dev"
+# is the newest build of master. Set it to a release, such as 1.2.3, to make
+# that release the default; being a change of the chart, that publishes a new
+# chart version.
+appVersion: dev
+home: https://github.com/jeblog-dev/jeblog
+sources:
+  - https://github.com/jeblog-dev/jeblog
+keywords:
+  - monitoring
+  - logs
+  - crash
+  - events
+  - slack
+  - opsgenie

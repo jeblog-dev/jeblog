@@ -1,0 +1,68 @@
+replicaCount: 3
+image:
+  # A line of releases: a moving tag, and a number without the quotes.
+  tag: "1.10"
+config:
+  cluster: ci
+  sinks:
+    - name: stdout
+      type: stdout
+    - name: slack-ops
+      type: slack
+      slack:
+        webhookURL: ${SLACK_WEBHOOK_OPS}
+    - name: mail
+      type: email
+      email:
+        host: smtp.example.com
+        username: jeblog@example.com
+        password: ${SMTP_PASSWORD}
+        from: jeblog <jeblog@example.com>
+        to: [ops@example.com]
+    - name: oncall
+      type: jsm
+      jsm:
+        apiKey: ${JSM_API_KEY}
+  routes:
+    - name: everything
+      sinks: [stdout]
+    - name: events
+      match:
+        kinds: [event]
+      sinks: [slack-ops, mail]
+      throttle: 10m
+    - name: oom
+      match:
+        reasons: [OOMKilled]
+      sinks: [oncall]
+  lifecycle:
+    sinks: [slack-ops, stdout]
+    debug: true
+secret:
+  values:
+    SLACK_WEBHOOK_OPS: https://hooks.slack.com/services/T000/B000/XXXX
+    SMTP_PASSWORD: "p4ss: with 'quotes' and $dollars"
+    # In quotes: a secret is a string, and 12345678 without them would be
+    # the number 1.2345678e+07.
+    JSM_API_KEY: "12345678"
+env:
+  CLUSTER_NAME: ci
+  # Names and values that YAML would read as something else when unquoted.
+  "NO": "1e6"
+extraEnv:
+  - name: SLACK_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: slack
+        key: bot-token
+metrics:
+  port: 9090
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: prometheus
+podAnnotations:
+  example.com/team: platform
+tolerations:
+  - key: dedicated
+    operator: Exists

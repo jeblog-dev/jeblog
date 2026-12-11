@@ -1,0 +1,204 @@
+# Two replicas watch the cluster at the same time. Each crash and event is
+# claimed by one of them through a Lease, so it is delivered once; if the
+# replica that claimed it dies, the other one takes it over.
+replicaCount: 2
+
+image:
+  repository: ghcr.io/jeblog-dev/jeblog
+  # The version of jeblog to run, e.g. "1.2.3". Defaults to the chart's
+  # appVersion. The chart and jeblog are versioned separately: a new jeblog
+  # release does not need a new chart, only a new tag here. Keep the quotes:
+  # without them 1.10 is a number, and the same number as 1.1.
+  tag: ""
+  # Defaults to IfNotPresent for a full version (1.2.3, 1.3.0-rc.1), which
+  # is never rebuilt, and to Always for every other tag (dev, latest, 1,
+  # 1.2): those move.
+  pullPolicy: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# The jeblog configuration, written to the configuration file as it is.
+# Reference: https://github.com/jeblog-dev/jeblog#configuration
+#
+# Passwords, tokens and webhook addresses do not belong here. Write ${NAME}
+# in their place and provide NAME through the secret section below.
+config:
+  # Name of the cluster, shown in every message.
+  cluster: ""
+
+  # How far back to look after a start. Older crashes and events are ignored.
+  maxAge: 10m
+
+  crashes:
+    enabled: true
+    # Log lines collected from a crashed container.
+    tailLines: 100
+    # Also report containers that exit with code 0.
+    includeCleanExits: false
+    # Also report containers that Kubernetes stopped on purpose (eviction,
+    # preemption, node shutdown, sidecars of a finished pod). For debugging.
+    includeDisruptions: false
+
+  events:
+    enabled: true
+    types: [Warning]
+
+  # Records matching any of these are dropped.
+  ignore: []
+  # - kinds: [event]
+  #   reasons: [FailedScheduling]
+  #   namespaces: [batch-*]
+
+  sinks:
+    - name: stdout
+      type: stdout
+    # - name: slack-ops
+    #   type: slack
+    #   slack:
+    #     webhookURL: ${SLACK_WEBHOOK_OPS}
+    # - name: slack-shop
+    #   type: slack
+    #   slack:
+    #     token: ${SLACK_TOKEN}
+    #     channel: "#shop-alerts"
+    # - name: mail
+    #   type: email
+    #   email:
+    #     host: smtp.example.com
+    #     username: jeblog@example.com
+    #     password: ${SMTP_PASSWORD}
+    #     from: jeblog <jeblog@example.com>
+    #     to: [ops@example.com]
+    # - name: oncall
+    #   type: opsgenie          # or jsm, for Jira Service Management Operations
+    #   opsgenie:
+    #     apiKey: ${OPSGENIE_API_KEY}
+    #     region: eu
+    #     priority: P2
+
+  # Every matching route delivers; a route with stop: true ends the evaluation.
+  routes:
+    - name: everything
+      sinks: [stdout]
+    # - name: checkout
+    #   match:
+    #     namespaces: [shop]
+    #     workloads: [Deployment/checkout]
+    #   sinks: [slack-shop]
+    #   stop: true
+    # - name: shop
+    #   match:
+    #     namespaces: [shop]
+    #   sinks: [slack-shop]
+    # - name: events
+    #   match:
+    #     kinds: [event]
+    #   sinks: [slack-ops]
+    #   throttle: 10m
+    # - name: oom
+    #   match:
+    #     kinds: [crash]
+    #     reasons: [OOMKilled]
+    #   sinks: [oncall]
+
+  # What jeblog reports about itself, past the routes.
+  lifecycle:
+    # Where to say that jeblog started after no replica had been running (a
+    # new installation, or the end of an outage) and for how long it was
+    # down. One replica restarting next to a running one is not a start.
+    # Names of sinks from the list above; with none, the start is only
+    # written to the log.
+    sinks: []
+    # sinks: [slack-ops]
+    # Also report every replica that starts or is stopped and every record
+    # taken over from a replica that died. Noisy; for watching the replicas
+    # cover for each other.
+    debug: false
+
+# The secrets the configuration refers to as ${NAME}. Every key becomes an
+# environment variable of that name. Use one of the two:
+secret:
+  # The name of a Secret you manage yourself (a SealedSecret, External
+  # Secrets, ...).
+  existingSecret: ""
+  # Or the values, from which the chart creates the Secret. Keep them out of
+  # version control: pass them with --set-string or from an encrypted values
+  # file. Each has to be a string; put numbers and words like true in
+  # quotes, or they would not arrive as they are written.
+  values: {}
+  #   SLACK_WEBHOOK_OPS: https://hooks.slack.com/services/...
+  #   SMTP_PASSWORD: "48151623"
+
+# Plain environment variables, also usable as ${NAME} in the configuration.
+# Strings as well: put numbers and words like true in quotes.
+env: {}
+#   CLUSTER_NAME: production
+#   HTTPS_PROXY_PORT: "3128"
+
+# Environment variables in full form, for values taken from single keys of
+# other Secrets or ConfigMaps.
+extraEnv: []
+# - name: SLACK_TOKEN
+#   valueFrom:
+#     secretKeyRef:
+#       name: slack
+#       key: bot-token
+
+serviceAccount:
+  create: true
+  # Defaults to the full name of the release.
+  name: ""
+  annotations: {}
+
+rbac:
+  create: true
+
+# Address of /metrics, /healthz and /readyz.
+metrics:
+  port: 8080
+  service:
+    enabled: true
+    annotations: {}
+  # Requires the Prometheus Operator.
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+
+podDisruptionBudget:
+  # Only rendered with more than one replica.
+  enabled: true
+  minAvailable: 1
+
+resources:
+  requests:
+    cpu: 20m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+deploymentAnnotations: {}
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []
+# When empty, replicas prefer to run on different nodes.
+affinity: {}
+topologySpreadConstraints: []

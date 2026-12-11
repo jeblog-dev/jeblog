@@ -1,0 +1,20 @@
+jeblog {{ include "jeblog.imageTag" . }} is watching the cluster with {{ .Values.replicaCount }} replica(s).
+
+To see it work, crash something and wait until it has failed:
+
+  kubectl run jeblog-test --restart=Never --image=busybox -- sh -c 'echo "about to fail"; exit 1'
+  kubectl wait --for=jsonpath='{.status.phase}'=Failed pod/jeblog-test --timeout=60s
+
+Each record is delivered by one replica, so read the logs of all of them:
+their own messages (stderr) and the records of the stdout sink (stdout).
+
+  kubectl logs --namespace {{ .Release.Namespace }} --selector app.kubernetes.io/name={{ include "jeblog.name" . }},app.kubernetes.io/instance={{ .Release.Name }} --tail=-1 --prefix
+
+Delete the pod only afterwards: a pod that is being deleted is not reported.
+
+  kubectl delete pod jeblog-test
+{{- if not (include "jeblog.secretName" .) }}
+
+No secret is configured. Sinks that need a password, a token or a webhook
+read it from the environment: set secret.existingSecret or secret.values.
+{{- end }}

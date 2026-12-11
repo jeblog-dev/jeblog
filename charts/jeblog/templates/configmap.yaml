@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "jeblog.fullname" . | quote }}
+  labels:
+    {{- include "jeblog.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    {{- include "jeblog.config" . | nindent 4 }}
