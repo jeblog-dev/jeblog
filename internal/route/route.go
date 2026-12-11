@@ -89,6 +89,11 @@ func Matches(m config.Match, rec *model.Record, loc *time.Location) bool {
 			return false
 		}
 	}
+	for k, v := range m.Annotations {
+		if got, ok := rec.Annotations[k]; !ok || got != v {
+			return false
+		}
+	}
 	if limit := m.PodYoungerThan.D(); limit > 0 {
 		// The age is taken at the time of the record, not now, so that every
 		// replica decides the same and a record that waited is not judged by

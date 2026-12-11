@@ -164,6 +164,7 @@ func (e *Events) observe(ev *corev1.Event, startup bool) {
 			if pod, err := e.Pods.Pods(obj.Namespace).Get(obj.Name); err == nil && samePod(pod, obj) {
 				rec.Workload = Workload(pod)
 				rec.Labels = pod.Labels
+				rec.Annotations = pod.Annotations
 				rec.Node = pod.Spec.NodeName
 				rec.PodSince = Since(pod)
 			}

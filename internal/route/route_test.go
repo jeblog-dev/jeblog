@@ -20,6 +20,12 @@ func event(ns, reason, typ string) *model.Record {
 		Event: &model.Event{Type: typ, Object: "Pod/pod-1"}}
 }
 
+func annotated(key, value string) *model.Record {
+	rec := crash("shop", "Deployment/checkout", "c", "Error")
+	rec.Annotations = map[string]string{key: value}
+	return rec
+}
+
 func TestMatches(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -49,6 +55,10 @@ func TestMatches(t *testing.T) {
 		{"labels", config.Match{Labels: map[string]string{"app": "checkout", "tier": "web"}}, crash("shop", "", "c", "Error"), true},
 		{"labels miss", config.Match{Labels: map[string]string{"app": "cart"}}, crash("shop", "", "c", "Error"), false},
 		{"labels on record without labels", config.Match{Labels: map[string]string{"app": "cart"}}, event("shop", "x", "Warning"), false},
+		{"annotations", config.Match{Annotations: map[string]string{"example.com/team": "payments"}}, annotated("example.com/team", "payments"), true},
+		{"annotations miss", config.Match{Annotations: map[string]string{"example.com/team": "payments"}}, annotated("example.com/team", "shop"), false},
+		{"annotations on record without annotations", config.Match{Annotations: map[string]string{"example.com/team": "payments"}}, crash("shop", "", "c", "Error"), false},
+		{"annotations are not labels", config.Match{Annotations: map[string]string{"app": "checkout"}}, crash("shop", "", "c", "Error"), false},
 		{"all conditions must hold", config.Match{Namespaces: []string{"shop"}, Reasons: []string{"OOMKilled"}}, crash("shop", "", "c", "Error"), false},
 	}
 	for _, tc := range cases {

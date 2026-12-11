@@ -189,6 +189,13 @@ routes:
         tier: critical
     sinks: [opsgenie, mail]
 
+  # By an annotation of the pods, set in the pod template of the workload.
+  - name: payments-team
+    match:
+      annotations:
+        example.com/team: payments
+    sinks: [slack-shop]
+
   # By the time of day. hours takes records from the listed parts of the
   # week, excludeHours records from any other time: here, whatever crashes
   # in the payments namespaces outside office hours also raises an alert. An

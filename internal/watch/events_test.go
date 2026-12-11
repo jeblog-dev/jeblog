@@ -2,6 +2,8 @@ package watch
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -194,6 +196,7 @@ func TestRecordsSayHowLongThePodHasBeenOnItsNode(t *testing.T) {
 
 	// A pod that waited for a node: old by its creation, new on the node.
 	waited := pod()
+	waited.Annotations = map[string]string{"example.com/team": "payments"}
 	waited.CreationTimestamp = metav1.NewTime(created)
 	waited.Status.Conditions = []corev1.PodCondition{
 		{Type: corev1.PodReady, Status: corev1.ConditionFalse, LastTransitionTime: metav1.NewTime(now)},
@@ -203,6 +206,14 @@ func TestRecordsSayHowLongThePodHasBeenOnItsNode(t *testing.T) {
 	e.Observe(backOff(1, time.Second))
 	if len(*got) != 1 || !(*got)[0].PodSince.Equal(scheduled) {
 		t.Errorf("records = %+v, want one dated from the scheduling of the pod", *got)
+	}
+	// The annotations of the pod come along, for routes to match on, and
+	// stay out of what is delivered.
+	if (*got)[0].Annotations["example.com/team"] != "payments" {
+		t.Errorf("annotations = %v, want those of the pod", (*got)[0].Annotations)
+	}
+	if out, err := json.Marshal((*got)[0]); err != nil || strings.Contains(string(out), "payments") {
+		t.Errorf("delivered record = %s (%v), want it without the annotations", out, err)
 	}
 
 	// A pod that has no node yet is dated from its creation.
@@ -232,8 +243,12 @@ func TestRecordsSayHowLongThePodHasBeenOnItsNode(t *testing.T) {
 		LastTerminationState: corev1.ContainerState{Terminated: terminated("containerd://old", 1, time.Minute)},
 	})
 	crashed.Status.Conditions = waited.Status.Conditions
+	crashed.Annotations = waited.Annotations
 	c, crashes := newCrashes(t, crashed)
 	c.Observe(crashed)
+	if len(*crashes) != 1 || (*crashes)[0].rec.Annotations["example.com/team"] != "payments" {
+		t.Errorf("crashes = %+v, want one with the annotations of the pod", *crashes)
+	}
 	if len(*crashes) != 1 || !(*crashes)[0].rec.PodSince.Equal(scheduled) {
 		t.Errorf("crashes = %+v, want one dated from the scheduling of the pod", *crashes)
 	}

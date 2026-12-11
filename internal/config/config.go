@@ -220,6 +220,7 @@ type Match struct {
 	Reasons           []string          `json:"reasons"`           // globs, e.g. OOMKilled, BackOff
 	EventTypes        []string          `json:"eventTypes"`        // Warning, Normal
 	Labels            map[string]string `json:"labels"`            // pod labels, exact
+	Annotations       map[string]string `json:"annotations"`       // pod annotations, exact
 	// PodYoungerThan matches records about a pod that got to its node less
 	// than this long before the record's time.
 	PodYoungerThan Duration `json:"podYoungerThan"`
@@ -242,7 +243,7 @@ func (c *Config) Location() *time.Location {
 func (m Match) IsZero() bool {
 	return len(m.Kinds)+len(m.Namespaces)+len(m.ExcludeNamespaces)+len(m.Workloads)+
 		len(m.Pods)+len(m.Containers)+len(m.Reasons)+len(m.EventTypes)+len(m.Labels) == 0 &&
-		m.PodYoungerThan == 0 && len(m.Hours)+len(m.ExcludeHours) == 0
+		m.PodYoungerThan == 0 && len(m.Hours)+len(m.ExcludeHours)+len(m.Annotations) == 0
 }
 
 // Sink types.

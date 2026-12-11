@@ -175,7 +175,7 @@ All the conditions of a `match` that are set must hold; a condition holds
 when any of its entries does. Entries of `namespaces`, `excludeNamespaces`,
 `workloads`, `pods`, `containers` and `reasons` are globs, where `*` matches
 anything except `/`. `kinds` and `eventTypes` take fixed values. None of
-these is case-sensitive; `labels` are matched exactly. `podYoungerThan` is a
+these is case-sensitive; `labels` and `annotations` are matched exactly. `podYoungerThan` is a
 duration; `hours` and `excludeHours` are described [below](#by-the-time-of-day).
 
 | Condition | Example | Matches |
@@ -189,6 +189,7 @@ duration; `hours` and `excludeHours` are described [below](#by-the-time-of-day).
 | `reasons` | `[OOMKilled]` | The termination reason of a crash, or the reason of an event. |
 | `eventTypes` | `[Warning]` | The type of an event. |
 | `labels` | `{tier: critical}` | Labels of the pod, exact match. |
+| `annotations` | `{example.com/team: payments}` | Annotations of the pod, exact match. |
 | `podYoungerThan` | `5m` | Records about a pod that got to its node less than this long before. |
 | `hours` | `["Mon-Fri 09:00-17:00"]` | Records from these parts of the week. |
 | `excludeHours` | `["Mon-Fri 09:00-17:00"]` | Records from any other time. |
@@ -220,7 +221,8 @@ routes:
       workloads: ["*/checkout"]
     sinks: [slack-checkout]
     stop: true
-  # A group of them: by namespace, or by a label of their pods.
+  # A group of them: by namespace, or by a label or an annotation of their
+  # pods.
   - name: payments
     match:
       namespaces: [payments, billing-*]
@@ -231,6 +233,11 @@ routes:
       labels: {team: payments}
     sinks: [slack-payments]
     stop: true
+  - name: payments-by-annotation
+    match:
+      annotations: {example.com/team: payments}
+    sinks: [slack-payments]
+    stop: true
   # Everything else.
   - name: rest
     sinks: [slack-ops]
@@ -239,6 +246,11 @@ routes:
 `stop` keeps a record that found its channel out of the routes below;
 without it the record goes to `#ops-alerts` as well. The app behind the token
 has to be a member of every channel it posts to.
+
+Labels and annotations are those of the pod, so set them in the pod template
+of the workload (`spec.template.metadata`), not on the Deployment itself.
+Records that are not about a pod, such as an event about a Deployment or a
+node, have neither: match those by namespace or by name.
 
 #### By the time of day
 
