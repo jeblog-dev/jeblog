@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jeblog Helm repository</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 42rem; margin: 3rem auto; padding: 0 1rem; }
+  pre { background: #f4f4f4; padding: 1rem; overflow-x: auto; }
+  @media (prefers-color-scheme: dark) { body { background: #111; color: #eee; } pre { background: #222; } a { color: #8cf; } }
+</style>
+<h1>jeblog Helm repository</h1>
+<p>This address is a Helm repository, not a website.</p>
+<pre>helm repo add jeblog https://jeblog-dev.github.io/jeblog
+helm repo update
+helm install jeblog jeblog/jeblog --namespace jeblog --create-namespace</pre>
+<p><a href="index.yaml">index.yaml</a> lists the available versions. Documentation: <a href="https://github.com/jeblog-dev/jeblog">github.com/jeblog-dev/jeblog</a>.</p>
+</html>
