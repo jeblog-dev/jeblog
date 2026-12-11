@@ -144,11 +144,11 @@ func TestSlackTokenEvent(t *testing.T) {
 	if msg.Channel != "#ops" {
 		t.Errorf("channel = %q", msg.Channel)
 	}
-	title := msg.Attachments[0].Blocks[0].Text.Text
+	title := msg.Blocks[0].Text.Text
 	if !strings.Contains(title, "FailedScheduling") || !strings.Contains(title, "×3") {
 		t.Errorf("title = %q", title)
 	}
-	if body := msg.Attachments[0].Blocks[1].Text.Text; !strings.Contains(body, "&lt;none&gt;") {
+	if body := msg.Attachments[0].Blocks[0].Text.Text; !strings.Contains(body, "&lt;none&gt;") {
 		t.Errorf("message = %q", body)
 	}
 }
@@ -534,10 +534,10 @@ func TestSlackLifecycle(t *testing.T) {
 	if att.Color != colorStarted {
 		t.Errorf("color = %q, want the colour of a start", att.Color)
 	}
-	if title := att.Blocks[0].Text.Text; title != ":rocket: *jeblog started*" {
+	if title := msg.Blocks[0].Text.Text; title != ":rocket: *jeblog started*" {
 		t.Errorf("title = %q", title)
 	}
-	if text := att.Blocks[1].Text.Text; !strings.Contains(text, "for 4m12s &lt;sic&gt;.") {
+	if text := att.Blocks[0].Text.Text; !strings.Contains(text, "for 4m12s &lt;sic&gt;.") {
 		t.Errorf("message = %q", text)
 	}
 	all := string((*got)[0].body)
@@ -550,8 +550,66 @@ func TestSlackLifecycle(t *testing.T) {
 	// What a single replica does is not dressed up as a start of the service.
 	rec := startedRecord()
 	rec.Reason = model.ReasonReplicaStopping
-	if att := s.message(rec).Attachments[0]; att.Color != colorNormal || !strings.HasPrefix(att.Blocks[0].Text.Text, ":gear: ") {
-		t.Errorf("replica report looks like a service start: %+v", att)
+	if msg := s.message(rec); msg.Attachments[0].Color != colorNormal || !strings.HasPrefix(msg.Blocks[0].Text.Text, ":gear: ") {
+		t.Errorf("replica report looks like a service start: %+v", msg)
+	}
+}
+
+// Slack shows the text of a message that has nothing but an attachment as
+// its body, above the attachment. With blocks of its own the message keeps
+// the text for notifications, and nothing is said twice.
+func TestSlackSaysEverythingOnce(t *testing.T) {
+	srv, got := server(t, ok)
+	s := NewSlack(config.Slack{WebhookURL: srv.URL})
+	rec := eventRecord()
+	rec.Message = "0/16 nodes are available: 2 Insufficient cpu. ```not a fence``` <!channel>"
+	if err := s.Send(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	var msg slackMessage
+	if err := json.Unmarshal((*got)[0].body, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg.Text, rec.Reason) || !strings.Contains(msg.Text, "0/16 nodes are available") {
+		t.Errorf("text = %q, want a summary for notifications", msg.Text)
+	}
+	if len(msg.Blocks) != 1 || !strings.Contains(msg.Blocks[0].Text.Text, "*"+rec.Reason+"*") {
+		t.Fatalf("blocks = %+v, want the headline and nothing else", msg.Blocks)
+	}
+	if len(msg.Attachments) != 1 || msg.Attachments[0].Color != colorWarning {
+		t.Fatalf("attachments = %+v, want the details in the colour of a warning", msg.Attachments)
+	}
+	// What the cluster said is shown word for word, as code, and cannot
+	// close the block or call the channel.
+	want := "```\n0/16 nodes are available: 2 Insufficient cpu. '''not a fence''' &lt;!channel&gt;\n```"
+	if body := msg.Attachments[0].Blocks[0].Text.Text; body != want {
+		t.Errorf("message = %q, want %q", body, want)
+	}
+	// The headline is not repeated in the details.
+	for _, b := range msg.Attachments[0].Blocks {
+		if b.Text != nil && strings.Contains(b.Text.Text, "*"+rec.Reason+"*") {
+			t.Errorf("the details repeat the headline: %q", b.Text.Text)
+		}
+	}
+}
+
+func TestSlackUpdate(t *testing.T) {
+	rec := startedRecord()
+	rec.Reason = model.ReasonServiceUpdated
+	rec.Lifecycle.PreviousVersion = "1.2.2"
+	s := NewSlack(config.Slack{WebhookURL: "https://example.test/hook"})
+	msg := s.message(rec)
+	att := msg.Attachments[0]
+	if att.Color != colorStarted || msg.Blocks[0].Text.Text != ":arrows_counterclockwise: *jeblog updated*" {
+		t.Errorf("update looks like this: %+v", msg)
+	}
+	fields := att.Blocks[len(att.Blocks)-1].Fields
+	found := false
+	for _, f := range fields {
+		found = found || f.Text == "*Version before*\n1.2.2"
+	}
+	if !found {
+		t.Errorf("fields = %+v, want the version before", fields)
 	}
 }
 

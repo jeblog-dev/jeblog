@@ -321,3 +321,177 @@ func TestInstallationsHaveSeparateHeartbeats(t *testing.T) {
 		t.Fatalf("team-b: %+v (decided %v), want a service start of its own", start, decided)
 	}
 }
+
+func running(h *Heartbeat, version, cfg string) *Heartbeat {
+	return h.Running(Release{Version: version, Config: cfg})
+}
+
+func recorded(t *testing.T, client *fake.Clientset) Release {
+	t.Helper()
+	lease, err := client.CoordinationV1().Leases("jeblog").Get(context.Background(), leaseName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return releaseOf(lease)
+}
+
+// The first replica of another release that joins has begun a rolling
+// update; the ones that follow it have not.
+func TestFirstReplicaOfAnotherReleaseBeginsAnUpdate(t *testing.T) {
+	client, clk, replica := setup(t)
+	guardUpdates(client)
+	old := running(replica("old"), "1.0.0", "aaa")
+	var seen observation
+	if start, decided := look(t, old, &seen); !decided || !start.Service || start.Updated {
+		t.Fatalf("old: %+v (decided %v), want a start of the service", start, decided)
+	}
+	if got := recorded(t, client); got != (Release{Version: "1.0.0", Config: "aaa"}) {
+		t.Fatalf("recorded %+v, want what the first replica runs", got)
+	}
+
+	first, second := running(replica("new-1"), "1.1.0", "aaa"), running(replica("new-2"), "1.1.0", "aaa")
+	var seenFirst, seenSecond observation
+	look(t, first, &seenFirst)
+	look(t, second, &seenSecond)
+	clk.Advance(10 * time.Second)
+	beat(t, old)
+
+	start, decided := look(t, first, &seenFirst)
+	if !decided || start.Service || !start.Updated || start.Before != (Release{Version: "1.0.0", Config: "aaa"}) || start.Peer != "old" {
+		t.Fatalf("first: %+v (decided %v), want the update from 1.0.0 noticed", start, decided)
+	}
+	start, decided = look(t, second, &seenSecond)
+	if !decided || start.Service || start.Updated {
+		t.Fatalf("second: %+v (decided %v), want a replica that joined and nothing more", start, decided)
+	}
+
+	// The old replica renews the heartbeat until it is replaced, and leaves
+	// alone what the new one wrote down.
+	clk.Advance(10 * time.Second)
+	beat(t, old)
+	if got := recorded(t, client); got != (Release{Version: "1.1.0", Config: "aaa"}) {
+		t.Errorf("recorded %+v after a renewal by the old replica, want the new release kept", got)
+	}
+	// And noting the update did not pass for a renewal.
+	lease, err := client.CoordinationV1().Leases("jeblog").Get(context.Background(), leaseName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if holderOf(lease) != "old" {
+		t.Errorf("holder = %q, want the replica that renews", holderOf(lease))
+	}
+
+	// The same version with another configuration is an update as well.
+	reconfigured := running(replica("new-3"), "1.1.0", "bbb")
+	var seenThird observation
+	look(t, reconfigured, &seenThird)
+	clk.Advance(10 * time.Second)
+	beat(t, old)
+	start, decided = look(t, reconfigured, &seenThird)
+	if !decided || !start.Updated || start.Before != (Release{Version: "1.1.0", Config: "aaa"}) {
+		t.Fatalf("reconfigured: %+v (decided %v), want the change of configuration noticed", start, decided)
+	}
+}
+
+// A heartbeat written by a version that recorded nothing: the first replica
+// that does is told so, with nothing to compare with.
+func TestUpdateFromAReleaseThatRecordedNothing(t *testing.T) {
+	client, clk, replica := setup(t)
+	guardUpdates(client)
+	old := replica("old")
+	var seen observation
+	look(t, old, &seen)
+
+	fresh := running(replica("new"), "1.1.0", "aaa")
+	var seenFresh observation
+	look(t, fresh, &seenFresh)
+	clk.Advance(10 * time.Second)
+	beat(t, old)
+	start, decided := look(t, fresh, &seenFresh)
+	if !decided || !start.Updated || start.Before != (Release{}) {
+		t.Fatalf("got %+v (decided %v), want an update from an unknown release", start, decided)
+	}
+
+	// A replica that does not say what it runs never begins an update.
+	silent := replica("silent")
+	var seenSilent observation
+	look(t, silent, &seenSilent)
+	clk.Advance(10 * time.Second)
+	beat(t, old)
+	if start, decided := look(t, silent, &seenSilent); !decided || start.Updated {
+		t.Fatalf("silent: %+v (decided %v), want no update", start, decided)
+	}
+	if got := recorded(t, client); got != (Release{Version: "1.1.0", Config: "aaa"}) {
+		t.Errorf("recorded %+v, want it untouched", got)
+	}
+}
+
+// After an outage the start says what was running before it.
+func TestStartOfTheServiceSaysWhatRanBefore(t *testing.T) {
+	client, clk, replica := setup(t)
+	guardUpdates(client)
+	var seen observation
+	look(t, running(replica("old"), "1.0.0", "aaa"), &seen)
+	clk.Advance(time.Hour)
+
+	var seenNext observation
+	start, decided := look(t, running(replica("next"), "1.1.0", "aaa"), &seenNext)
+	if !decided || !start.Service || start.Updated || start.Before != (Release{Version: "1.0.0", Config: "aaa"}) {
+		t.Fatalf("got %+v (decided %v), want a start of the service after 1.0.0", start, decided)
+	}
+	if got := recorded(t, client); got != (Release{Version: "1.1.0", Config: "aaa"}) {
+		t.Errorf("recorded %+v, want what runs now", got)
+	}
+}
+
+// However many replicas of the new release join at the same moment, one of
+// them begins the update.
+func TestConcurrentJoinsAgreeOnWhoBeginsTheUpdate(t *testing.T) {
+	for round := range 20 {
+		client, clk, replica := setup(t)
+		guardUpdates(client)
+		old := running(replica("old"), "1.0.0", "aaa")
+		var seen observation
+		look(t, old, &seen)
+
+		const replicas = 6
+		joiners := make([]*Heartbeat, replicas)
+		observed := make([]observation, replicas)
+		for i := range replicas {
+			joiners[i] = running(replica("r"+strconv.Itoa(i)), "1.1.0", "aaa")
+			look(t, joiners[i], &observed[i])
+		}
+		clk.Advance(10 * time.Second)
+		beat(t, old)
+
+		updated := make([]bool, replicas)
+		var wg sync.WaitGroup
+		for i := range replicas {
+			wg.Go(func() {
+				// A replica whose update lost against another looks again.
+				for range 50 {
+					start, decided, err := joiners[i].look(context.Background(), &observed[i])
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if decided {
+						updated[i] = start.Updated
+						return
+					}
+				}
+				t.Errorf("round %d: replica %d never joined", round, i)
+			})
+		}
+		wg.Wait()
+		n := 0
+		for _, u := range updated {
+			if u {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("round %d: %d replicas believe they began the update, want 1", round, n)
+		}
+	}
+}

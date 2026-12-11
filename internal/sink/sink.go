@@ -147,6 +147,8 @@ func lifecycleTitle(rec *model.Record) string {
 	switch rec.Reason {
 	case model.ReasonServiceStarted:
 		return "jeblog started"
+	case model.ReasonServiceUpdated:
+		return "jeblog updated"
 	case model.ReasonReplicaStarted:
 		what = "jeblog replica started"
 	case model.ReasonReplicaStopping:

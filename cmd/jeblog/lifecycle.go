@@ -60,6 +60,9 @@ func (r *reporter) started(start presence.Start, up time.Time) {
 		if r.debug() {
 			r.send(r.record(now, model.ReasonReplicaStarted, msg, model.Lifecycle{RunningSince: start.Since}))
 		}
+		if start.Updated {
+			r.updated(start, now)
+		}
 		return
 	}
 
@@ -76,8 +79,40 @@ func (r *reporter) started(start presence.Start, up time.Time) {
 		msg += fmt.Sprintf("No replica had been running for %s, since %s. It looks back %s only, so what happened between %s and %s was not reported.",
 			short(gap), stamp(start.LastSeen), short(maxAge), stamp(start.LastSeen), stamp(up.Add(-maxAge)))
 	}
+	detail := model.Lifecycle{DownSince: start.LastSeen}
+	if before := start.Before.Version; before != "" && before != version {
+		msg += fmt.Sprintf(" The version before was %s.", before)
+		detail.PreviousVersion = before
+	}
 	r.log.Info("the service started: no replica was running", "downSince", start.LastSeen)
-	r.send(r.record(now, model.ReasonServiceStarted, msg, model.Lifecycle{DownSince: start.LastSeen}))
+	r.send(r.record(now, model.ReasonServiceStarted, msg, detail))
+}
+
+// updated reports that this replica is the first of a rolling update: it
+// runs another version, or the same with another configuration, than the
+// replicas it joined.
+func (r *reporter) updated(start presence.Start, now time.Time) {
+	before := start.Before
+	detail := model.Lifecycle{RunningSince: start.Since}
+	// A digest that is missing on either side says nothing about a change.
+	detail.ConfigChanged = before.Config != "" && r.cfg.Digest() != "" && before.Config != r.cfg.Digest()
+	var msg string
+	switch {
+	case before.Version == "":
+		msg = fmt.Sprintf("jeblog %s is being rolled out; the replicas that were running did not say which version they are.", version)
+	case before.Version != version:
+		detail.PreviousVersion = before.Version
+		msg = fmt.Sprintf("jeblog is being updated from %s to %s", before.Version, version)
+		if detail.ConfigChanged {
+			msg += ", with a changed configuration"
+		}
+		msg += "."
+	default:
+		msg = fmt.Sprintf("jeblog %s is being rolled out with a changed configuration.", version)
+	}
+	msg += fmt.Sprintf(" Replica %s is the first; the others are replaced one after another, and no record is lost on the way.", r.identity)
+	r.log.Info("a rolling update has begun", "from", before.Version, "to", version, "configChanged", detail.ConfigChanged)
+	r.send(r.record(now, model.ReasonServiceUpdated, msg, detail))
 }
 
 // stopping reports that this replica was told to stop.

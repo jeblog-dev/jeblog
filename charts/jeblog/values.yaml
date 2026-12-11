@@ -135,8 +135,9 @@ config:
     # Where to say that jeblog started after no replica had been running (a
     # new installation, or the end of an outage) and for how long it was
     # down. One replica restarting next to a running one is not a start.
-    # Names of sinks from the list above; with none, the start is only
-    # written to the log.
+    # A rolling update to another version or configuration is said here too.
+    # Names of sinks from the list above; with none, both are only written
+    # to the log.
     sinks: []
     # sinks: [slack-ops]
     # Also report every replica that starts or is stopped and every record

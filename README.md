@@ -329,6 +329,19 @@ it was created. It is taken at the time of the event. A pod that is still
 failing after five minutes is reported then, because its events keep coming.
 An event about a pod that jeblog cannot find is not dropped.
 
+The same goes for a pod that waits for a node. With a cluster autoscaler a
+pod that does not fit anywhere is not a problem yet: a node is on its way.
+A pod that has no node counts from when it was created, so this drops the
+`FailedScheduling` of the first minutes and keeps that of a pod that is
+still waiting after them:
+
+```yaml
+ignore:
+  - kinds: [event]
+    reasons: [FailedScheduling]
+    podYoungerThan: 5m
+```
+
 A node that leaves: its pods are turned away, the pods of the DaemonSets are
 cleaned up, probes fail while pods shut down, and the autoscalers of the
 workloads have no metrics for the pods that replace them. The first kind
@@ -372,8 +385,14 @@ The sinks get one message when jeblog comes up after **no replica had been
 running**: a new installation, or the end of an outage of jeblog. The message
 says for how long nothing was running and, when that was longer than
 `maxAge`, which period went unreported. A replica that restarts while another
-one keeps running is not a start and is not announced; neither is a rolling
-update. However many replicas start together, the message is sent once.
+one keeps running is not a start and is not announced. However many replicas
+start together, the message is sent once.
+
+A **rolling update** is announced too, once, by the first replica that runs
+another version or was given another configuration than the replicas it
+joins: from which version to which, and whether the configuration changed.
+The replicas that follow it say nothing. A restart of the same version with
+the same configuration is not an update.
 
 `debug: true` adds a message for every replica that starts or is stopped and
 for every record taken over from a replica that died while delivering it. It

@@ -3,6 +3,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,7 +69,15 @@ type Config struct {
 	Lifecycle Lifecycle `json:"lifecycle"`
 	// Listen is the address of the HTTP server with /metrics, /healthz and /readyz.
 	Listen string `json:"listen"`
+
+	digest string
 }
+
+// Digest identifies the configuration as it is written in the file, before
+// the references to the environment are replaced: two replicas with the same
+// digest were given the same file. It is empty for a configuration that was
+// not parsed from one.
+func (c *Config) Digest() string { return c.digest }
 
 // Crashes configures collection of logs from terminated containers.
 type Crashes struct {
@@ -341,6 +351,11 @@ func Parse(data []byte, lookup func(string) (string, bool)) (*Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
 	}
+	// Of the parsed file, so that comments and layout do not count, and of
+	// the file before the references are replaced, so that it says nothing
+	// about a secret.
+	sum := sha256.Sum256(raw)
+	cfg.digest = hex.EncodeToString(sum[:6])
 	return &cfg, nil
 }
 

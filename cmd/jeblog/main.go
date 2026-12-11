@@ -252,7 +252,8 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 
 	go sweep(ctx, log, leases)
 	go announce(ctx, log, report,
-		presence.New(client.CoordinationV1().Leases(namespace), instance, identity, cfg.HA.ClaimTTL.D()))
+		presence.New(client.CoordinationV1().Leases(namespace), instance, identity, cfg.HA.ClaimTTL.D()).
+			Running(presence.Release{Version: version, Config: cfg.Digest()}))
 
 	select {
 	case <-ctx.Done():

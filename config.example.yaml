@@ -56,6 +56,12 @@ ignore:
   # Said once by every kubelet that starts, before it has measured the disk.
   - kinds: [event]
     reasons: [InvalidDiskCapacity]
+  # A pod that waits for the autoscaler to bring a node. One that has no node
+  # counts from when it was created: still waiting after five minutes, it is
+  # reported.
+  - kinds: [event]
+    reasons: [FailedScheduling]
+    podYoungerThan: 5m
   # A node that goes away, as nodes do under an autoscaler: its pods are
   # turned away and the pods of the DaemonSets are cleaned up.
   - kinds: [event]
@@ -229,7 +235,8 @@ lifecycle:
   # A message when jeblog starts after no replica had been running: a new
   # installation, or the end of an outage of jeblog. It says for how long
   # nothing was running and whether anything was missed. A replica that
-  # restarts while another one keeps running is not a start.
+  # restarts while another one keeps running is not a start. And a message
+  # when a rolling update to another version or configuration begins.
   sinks: [slack-ops]
   # Also report every replica that starts or is stopped, and every record
   # taken over from a replica that died while delivering it. For watching the

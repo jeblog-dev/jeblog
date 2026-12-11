@@ -53,10 +53,16 @@ func NewSlack(cfg config.Slack) *Slack {
 	}
 }
 
+// slackMessage is a headline with the details attached. Slack shows the text
+// only where it cannot show blocks, in a notification for one, as long as
+// the message has blocks of its own; with nothing but an attachment the text
+// would be the body of the message, and everything would be said twice. The
+// details are an attachment because only an attachment has a colour.
 type slackMessage struct {
 	Channel     string            `json:"channel,omitempty"`
 	Text        string            `json:"text"`
-	Attachments []slackAttachment `json:"attachments"`
+	Blocks      []slackBlock      `json:"blocks"`
+	Attachments []slackAttachment `json:"attachments,omitempty"`
 }
 
 type slackAttachment struct {
@@ -123,22 +129,27 @@ func (s *Slack) Send(ctx context.Context, rec *model.Record) error {
 	}
 }
 
-// message renders a record. Slack shows the text above the attachment and
-// reads it as mrkdwn, like the blocks, so it is escaped like them: an event
-// message is free text from the cluster and could otherwise mention
+// message renders a record. The summary is escaped like the blocks: an
+// event message is free text from the cluster and could otherwise mention
 // <!channel> or disguise a link.
 func (s *Slack) message(rec *model.Record) slackMessage {
 	msg := slackMessage{Channel: s.cfg.Channel}
 	var att slackAttachment
+	var summary string
 	switch rec.Kind {
 	case model.KindCrash:
-		msg.Text, att = s.crash(rec)
+		summary, att = s.crash(rec)
 	case model.KindLifecycle:
-		msg.Text, att = s.lifecycle(rec)
+		summary, att = s.lifecycle(rec)
 	default:
-		msg.Text, att = s.event(rec)
+		summary, att = s.event(rec)
 	}
-	msg.Attachments = []slackAttachment{att}
+	// The first block is the headline; the rest are the details.
+	msg.Text = summary
+	msg.Blocks, att.Blocks = att.Blocks[:1], att.Blocks[1:]
+	if len(att.Blocks) > 0 {
+		msg.Attachments = []slackAttachment{att}
+	}
 	return msg
 }
 
@@ -174,7 +185,7 @@ func (s *Slack) crash(rec *model.Record) (string, slackAttachment) {
 		{Type: "section", Fields: fields},
 	}
 	if rec.Message != "" {
-		blocks = append(blocks, slackBlock{Type: "section", Text: mrkdwn(escapeHead(rec.Message, 1000))})
+		blocks = append(blocks, slackBlock{Type: "section", Text: mrkdwn(code(rec.Message, 1000))})
 	}
 	switch {
 	case c.Logs != "":
@@ -217,7 +228,7 @@ func (s *Slack) event(rec *model.Record) (string, slackAttachment) {
 
 	blocks := []slackBlock{{Type: "section", Text: mrkdwn(title)}}
 	if rec.Message != "" {
-		blocks = append(blocks, slackBlock{Type: "section", Text: mrkdwn(escapeHead(rec.Message, 2500))})
+		blocks = append(blocks, slackBlock{Type: "section", Text: mrkdwn(code(rec.Message, 2500))})
 	}
 	if len(fields) > 0 {
 		blocks = append(blocks, slackBlock{Type: "section", Fields: fields})
@@ -233,8 +244,11 @@ func (s *Slack) lifecycle(rec *model.Record) (string, slackAttachment) {
 		l = &model.Lifecycle{}
 	}
 	icon, color := ":gear:", colorNormal
-	if rec.Reason == model.ReasonServiceStarted {
+	switch rec.Reason {
+	case model.ReasonServiceStarted:
 		icon, color = ":rocket:", colorStarted
+	case model.ReasonServiceUpdated:
+		icon, color = ":arrows_counterclockwise:", colorStarted
 	}
 
 	fields := []slackText{}
@@ -247,6 +261,7 @@ func (s *Slack) lifecycle(rec *model.Record) (string, slackAttachment) {
 	add("Namespace", rec.Namespace)
 	add("Replica", l.Replica)
 	add("Version", l.Version)
+	add("Version before", l.PreviousVersion)
 
 	blocks := []slackBlock{{Type: "section", Text: mrkdwn(icon + " *" + escape(lifecycleTitle(rec)) + "*")}}
 	if rec.Message != "" {
@@ -315,6 +330,14 @@ func escapeTail(s string, n int) string {
 // codeBlock formats the last lines of logs as a code block that fits a
 // section. When the logs do not fit, the end is kept: the last lines before a
 // crash are the interesting ones.
+// code renders what a program said, such as the message of an event, word
+// for word in a fixed-width block. A text that does not fit loses its end.
+func code(s string, limit int) string {
+	const fence = "```"
+	s = strings.ReplaceAll(strings.TrimRight(s, "\n"), fence, "'''")
+	return fence + "\n" + escapeHead(s, limit) + "\n" + fence
+}
+
 func codeBlock(logs string, maxLines int) string {
 	const fence = "```"
 	// A run of backticks inside the logs would close the block early.

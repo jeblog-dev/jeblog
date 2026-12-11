@@ -196,3 +196,70 @@ func TestShort(t *testing.T) {
 		}
 	}
 }
+
+// A rolling update is announced by its first replica, with or without debug.
+func TestUpdateIsReported(t *testing.T) {
+	cfg := lifecycleConfig(t, "false")
+	out := &syncBuffer{}
+	sinks, err := sink.Build(cfg, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pipe := pipeline.New(pipeline.Options{Sinks: sinks, Metrics: metrics.New("test", nil), Logger: log})
+	now := time.Now()
+
+	report := func(start presence.Start) []model.Record {
+		t.Helper()
+		before := len(out.records(t))
+		r := newReporter(context.Background(), cfg, log, pipe, "jeblog", "jeblog-a_1f")
+		r.started(start, now)
+		r.finish(5 * time.Second)
+		return out.records(t)[before:]
+	}
+
+	recs := report(presence.Start{Peer: "jeblog-b_2e", Since: now.Add(-time.Hour), Updated: true,
+		Before: presence.Release{Version: "0.9.0", Config: cfg.Digest()}})
+	if len(recs) != 1 || recs[0].Reason != model.ReasonServiceUpdated {
+		t.Fatalf("got %+v, want the update and nothing else", recs)
+	}
+	if want := "jeblog is being updated from 0.9.0 to " + version + ". Replica jeblog-a_1f is the first"; !strings.HasPrefix(recs[0].Message, want) {
+		t.Errorf("message = %q, want it to begin with %q", recs[0].Message, want)
+	}
+	if l := recs[0].Lifecycle; l.PreviousVersion != "0.9.0" || l.Version != version || l.ConfigChanged {
+		t.Errorf("lifecycle = %+v", l)
+	}
+
+	recs = report(presence.Start{Peer: "jeblog-b_2e", Updated: true,
+		Before: presence.Release{Version: "0.9.0", Config: "another"}})
+	if len(recs) != 1 || !strings.Contains(recs[0].Message, "to "+version+", with a changed configuration.") || !recs[0].Lifecycle.ConfigChanged {
+		t.Errorf("version and configuration: %+v", recs)
+	}
+
+	recs = report(presence.Start{Peer: "jeblog-b_2e", Updated: true,
+		Before: presence.Release{Version: version, Config: "another"}})
+	if len(recs) != 1 || !strings.HasPrefix(recs[0].Message, "jeblog "+version+" is being rolled out with a changed configuration.") ||
+		recs[0].Lifecycle.PreviousVersion != "" || !recs[0].Lifecycle.ConfigChanged {
+		t.Errorf("configuration only: %+v", recs)
+	}
+
+	recs = report(presence.Start{Peer: "jeblog-b_2e", Updated: true})
+	if len(recs) != 1 || !strings.Contains(recs[0].Message, "did not say which version they are") {
+		t.Errorf("unknown release: %+v", recs)
+	}
+
+	// A replica that joins what runs the same is still not news.
+	if recs = report(presence.Start{Peer: "jeblog-b_2e"}); len(recs) != 0 {
+		t.Errorf("a plain join was reported: %+v", recs)
+	}
+
+	// A start after an outage names the version before it, when it differs.
+	recs = report(presence.Start{Service: true, LastSeen: now.Add(-time.Minute), Before: presence.Release{Version: "0.9.0"}})
+	if len(recs) != 1 || !strings.HasSuffix(recs[0].Message, "The version before was 0.9.0.") || recs[0].Lifecycle.PreviousVersion != "0.9.0" {
+		t.Errorf("start after another version: %+v", recs)
+	}
+	recs = report(presence.Start{Service: true, LastSeen: now.Add(-time.Minute), Before: presence.Release{Version: version}})
+	if len(recs) != 1 || strings.Contains(recs[0].Message, "version before") {
+		t.Errorf("start after the same version: %+v", recs)
+	}
+}

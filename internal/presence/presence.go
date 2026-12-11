@@ -7,6 +7,11 @@
 // that no replica was running: the service as a whole is coming up. Taking an
 // expired heartbeat over is a guarded update, so when several replicas start
 // together exactly one of them is told that it started the service.
+//
+// The heartbeat also says what is running: the version and a digest of the
+// configuration. A replica that joins with something else is the first of a
+// rolling update, and writes that down in a guarded update too, so that
+// again exactly one replica is told.
 package presence
 
 import (
@@ -24,7 +29,17 @@ const (
 	labelName     = "app.kubernetes.io/name"
 	labelInstance = "app.kubernetes.io/instance"
 	labelPurpose  = "jeblog.dev/purpose"
+
+	annotationVersion = "jeblog.dev/version"
+	annotationConfig  = "jeblog.dev/config"
 )
+
+// Release is what a replica runs: its version and a digest of its
+// configuration. Either may be empty when it is not known.
+type Release struct {
+	Version string
+	Config  string
+}
 
 // LeaseName returns the name of the heartbeat Lease of an installation.
 func LeaseName(instance string) string { return instance + "-heartbeat" }
@@ -41,6 +56,13 @@ type Start struct {
 	Since time.Time
 	// Peer is, for a replica that joined, the identity of a replica that was alive.
 	Peer string
+	// Updated is true for a replica that joined with a release other than the
+	// one that was running, as the first to do so: a rolling update has begun.
+	Updated bool
+	// Before is the release that was running: for an update, and for a start
+	// of the service after an earlier run. It is empty when that run did not
+	// record it.
+	Before Release
 }
 
 // Heartbeat reads and keeps the heartbeat Lease.
@@ -49,6 +71,7 @@ type Heartbeat struct {
 	instance string
 	name     string
 	identity string
+	release  Release
 	ttl      time.Duration
 	now      func() time.Time
 }
@@ -58,6 +81,14 @@ type Heartbeat struct {
 // identity must be unique per process.
 func New(client coordinationclient.LeaseInterface, instance, identity string, ttl time.Duration) *Heartbeat {
 	return &Heartbeat{client: client, instance: instance, name: LeaseName(instance), identity: identity, ttl: ttl, now: time.Now}
+}
+
+// Running says what this replica runs, for the heartbeat to record and for
+// Join to compare with what the other replicas run. Without it nothing is
+// recorded and no update is ever noticed.
+func (h *Heartbeat) Running(release Release) *Heartbeat {
+	h.release = release
+	return h
 }
 
 // Join finds out whether the service was running when this replica started.
@@ -117,7 +148,7 @@ func (h *Heartbeat) look(ctx context.Context, seen *observation) (Start, bool, e
 		return Start{}, false, err
 	}
 
-	renew, holder := renewTime(lease), holderOf(lease)
+	renew, holder, before := renewTime(lease), holderOf(lease), releaseOf(lease)
 	if !h.expiry(lease).After(h.now()) {
 		// Nobody is running. The update carries the resource version, so of
 		// several replicas that start together only one gets through.
@@ -127,7 +158,7 @@ func (h *Heartbeat) look(ctx context.Context, seen *observation) (Start, bool, e
 			}
 			return Start{}, false, err
 		}
-		return Start{Service: true, LastSeen: renew}, true, nil
+		return Start{Service: true, LastSeen: renew, Before: before}, true, nil
 	}
 
 	if seen.made && (!renew.Equal(seen.renew) || holder != seen.holder) {
@@ -135,6 +166,20 @@ func (h *Heartbeat) look(ctx context.Context, seen *observation) (Start, bool, e
 		start := Start{Peer: holder}
 		if lease.Spec.AcquireTime != nil {
 			start.Since = lease.Spec.AcquireTime.Time
+		}
+		if h.release != (Release{}) && before != h.release {
+			// The others run something else: this is the first replica of an
+			// update, unless another one gets its update through first. Only
+			// what is running is written; the heartbeat stays that of the
+			// replica that renewed it.
+			h.record(lease)
+			if _, err := h.client.Update(ctx, lease, metav1.UpdateOptions{}); err != nil {
+				if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+					return Start{}, false, nil
+				}
+				return Start{}, false, err
+			}
+			start.Updated, start.Before = true, before
 		}
 		return start, true, nil
 	}
@@ -201,6 +246,11 @@ func (h *Heartbeat) stamp(lease *coordinationv1.Lease, started bool) *coordinati
 	lease.Labels[labelName] = "jeblog"
 	lease.Labels[labelInstance] = h.instance
 	lease.Labels[labelPurpose] = "heartbeat"
+	if started {
+		// A renewal leaves alone what is recorded as running: during an
+		// update the replicas of the old release renew the heartbeat too.
+		h.record(lease)
+	}
 	if started || lease.Spec.AcquireTime == nil {
 		lease.Spec.AcquireTime = &now
 	}
@@ -215,6 +265,22 @@ func (h *Heartbeat) stamp(lease *coordinationv1.Lease, started bool) *coordinati
 	lease.Spec.RenewTime = &now
 	lease.Spec.LeaseDurationSeconds = &seconds
 	return lease
+}
+
+// record writes down what this replica runs.
+func (h *Heartbeat) record(lease *coordinationv1.Lease) {
+	if h.release == (Release{}) {
+		return
+	}
+	if lease.Annotations == nil {
+		lease.Annotations = map[string]string{}
+	}
+	lease.Annotations[annotationVersion] = h.release.Version
+	lease.Annotations[annotationConfig] = h.release.Config
+}
+
+func releaseOf(lease *coordinationv1.Lease) Release {
+	return Release{Version: lease.Annotations[annotationVersion], Config: lease.Annotations[annotationConfig]}
 }
 
 func (h *Heartbeat) expiry(lease *coordinationv1.Lease) time.Time {

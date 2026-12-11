@@ -432,6 +432,35 @@ lifecycle:
 	}
 }
 
+// The digest tells configurations apart, and nothing else.
+func TestDigest(t *testing.T) {
+	digest := func(file string, vars map[string]string) string {
+		t.Helper()
+		cfg, err := Parse([]byte(file), env(vars))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.Digest()
+	}
+	const file = "cluster: a\nsinks:\n  - name: chat\n    type: slack\n    slack: {token: \"${TOKEN}\", channel: \"#ops\"}\nroutes: [{sinks: [chat]}]\n"
+	one := digest(file, map[string]string{"TOKEN": "xoxb-one"})
+	if len(one) != 12 {
+		t.Fatalf("digest = %q, want 12 characters", one)
+	}
+	if got := digest("# a comment\n\n"+file, map[string]string{"TOKEN": "xoxb-one"}); got != one {
+		t.Error("a comment changed the digest")
+	}
+	if got := digest(file, map[string]string{"TOKEN": "xoxb-two"}); got != one {
+		t.Error("the value of a secret changed the digest")
+	}
+	if got := digest(strings.Replace(file, "cluster: a", "cluster: b", 1), map[string]string{"TOKEN": "xoxb-one"}); got == one {
+		t.Error("another configuration has the same digest")
+	}
+	if got := (&Config{}).Digest(); got != "" {
+		t.Errorf("a configuration that was not parsed has the digest %q", got)
+	}
+}
+
 func TestParsePodYoungerThan(t *testing.T) {
 	cfg, err := Parse([]byte("sinks: [{name: out, type: stdout}]\nroutes: [{sinks: [out]}]\nignore: [{reasons: [Unhealthy], podYoungerThan: 5m}]"), env(nil))
 	if err != nil {
@@ -517,6 +546,9 @@ func options(t reflect.Type, node any, shown map[string]bool) {
 		object, _ := node.(map[string]any)
 		for i := range t.NumField() {
 			f := t.Field(i)
+			if !f.IsExported() {
+				continue
+			}
 			key, _, _ := strings.Cut(f.Tag.Get("json"), ",")
 			value, ok := object[key]
 			name := t.Name() + "." + key

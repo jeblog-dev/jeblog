@@ -22,6 +22,10 @@ const (
 const (
 	// ReasonServiceStarted: jeblog came up after no replica had been running.
 	ReasonServiceStarted = "ServiceStarted"
+	// ReasonServiceUpdated: the first replica of another version, or with
+	// another configuration, joined the replicas that were running: a rolling
+	// update has begun.
+	ReasonServiceUpdated = "ServiceUpdated"
 	// ReasonReplicaStarted: a replica joined replicas that were running.
 	ReasonReplicaStarted = "ReplicaStarted"
 	// ReasonReplicaStopping: a replica was told to stop.
@@ -93,6 +97,12 @@ type Lifecycle struct {
 	DownSince time.Time `json:"downSince,omitzero"`
 	// RunningSince is, for a replica that joined, when the service came up.
 	RunningSince time.Time `json:"runningSince,omitzero"`
+	// PreviousVersion is, for an update, the version that was running, when
+	// it is known.
+	PreviousVersion string `json:"previousVersion,omitempty"`
+	// ConfigChanged is, for an update, whether the configuration differs
+	// from the one that was running.
+	ConfigChanged bool `json:"configChanged,omitempty"`
 	// Record is, for a takeover, the ID of the record that was taken over.
 	Record string `json:"record,omitempty"`
 }
