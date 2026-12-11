@@ -42,6 +42,16 @@ ignore:
     reasons: [Unhealthy]
     pods: [checkout-*]
     containers: [istio-proxy]
+  # What a pod goes through while it starts, above all on a node that has
+  # just joined: the network is not up yet, volumes are not there yet, the
+  # first probes fail. Dropped only while the pod has been on its node for
+  # less than five minutes; a pod that keeps failing is reported after that.
+  - kinds: [event]
+    reasons: [Unhealthy, FailedMount, NetworkNotReady, FailedCreatePodSandBox]
+    podYoungerThan: 5m
+  # Said once by every kubelet that starts, before it has measured the disk.
+  - kinds: [event]
+    reasons: [InvalidDiskCapacity]
 
 sinks:
   # One JSON object per line on stdout, for Loki, Elasticsearch and the like.

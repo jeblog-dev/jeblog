@@ -185,3 +185,56 @@ func TestEventAboutAStaticPodFindsItsMirrorPod(t *testing.T) {
 		t.Errorf("an event about another pod of the same name got the labels of this one: %+v", rec)
 	}
 }
+
+// Records say since when their pod has been on its node, which is what
+// podYoungerThan goes by.
+func TestRecordsSayHowLongThePodHasBeenOnItsNode(t *testing.T) {
+	created := now.Add(-20 * time.Minute)
+	scheduled := now.Add(-time.Minute)
+
+	// A pod that waited for a node: old by its creation, new on the node.
+	waited := pod()
+	waited.CreationTimestamp = metav1.NewTime(created)
+	waited.Status.Conditions = []corev1.PodCondition{
+		{Type: corev1.PodReady, Status: corev1.ConditionFalse, LastTransitionTime: metav1.NewTime(now)},
+		{Type: corev1.PodScheduled, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(scheduled)},
+	}
+	e, got := newEvents(t, []string{"Warning"}, waited)
+	e.Observe(backOff(1, time.Second))
+	if len(*got) != 1 || !(*got)[0].PodSince.Equal(scheduled) {
+		t.Errorf("records = %+v, want one dated from the scheduling of the pod", *got)
+	}
+
+	// A pod that has no node yet is dated from its creation.
+	pending := pod()
+	pending.CreationTimestamp = metav1.NewTime(created)
+	pending.Status.Conditions = []corev1.PodCondition{
+		{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, LastTransitionTime: metav1.NewTime(scheduled)},
+	}
+	e, got = newEvents(t, []string{"Warning"}, pending)
+	e.Observe(backOff(1, time.Second))
+	if len(*got) != 1 || !(*got)[0].PodSince.Equal(created) {
+		t.Errorf("records = %+v, want one dated from the creation of the pod", *got)
+	}
+
+	// Without the pod nothing is known, and nothing is made up.
+	e, got = newEvents(t, []string{"Warning"})
+	e.Observe(backOff(1, time.Second))
+	if len(*got) != 1 || !(*got)[0].PodSince.IsZero() {
+		t.Errorf("records = %+v, want one without a date for the pod", *got)
+	}
+
+	// Crashes carry it too.
+	crashed := pod(corev1.ContainerStatus{
+		Name:                 "app",
+		RestartCount:         1,
+		State:                corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		LastTerminationState: corev1.ContainerState{Terminated: terminated("containerd://old", 1, time.Minute)},
+	})
+	crashed.Status.Conditions = waited.Status.Conditions
+	c, crashes := newCrashes(t, crashed)
+	c.Observe(crashed)
+	if len(*crashes) != 1 || !(*crashes)[0].rec.PodSince.Equal(scheduled) {
+		t.Errorf("crashes = %+v, want one dated from the scheduling of the pod", *crashes)
+	}
+}

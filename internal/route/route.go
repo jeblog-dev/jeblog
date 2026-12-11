@@ -87,6 +87,14 @@ func Matches(m config.Match, rec *model.Record) bool {
 			return false
 		}
 	}
+	if limit := m.PodYoungerThan.D(); limit > 0 {
+		// The age is taken at the time of the record, not now, so that every
+		// replica decides the same and a record that waited is not judged by
+		// its wait.
+		if rec.PodSince.IsZero() || rec.Time.Sub(rec.PodSince) >= limit {
+			return false
+		}
+	}
 	return true
 }
 

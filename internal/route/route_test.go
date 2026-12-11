@@ -3,6 +3,7 @@ package route
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/jeblog-dev/jeblog/internal/config"
 	"github.com/jeblog-dev/jeblog/internal/model"
@@ -53,6 +54,38 @@ func TestMatches(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := Matches(tc.match, tc.rec); got != tc.want {
+				t.Errorf("Matches = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A record about a pod that has just got to its node can be told from one
+// about a pod that has been there for a while.
+func TestMatchesPodYoungerThan(t *testing.T) {
+	at := time.Date(2026, 12, 11, 17, 5, 0, 0, time.UTC)
+	young := config.Match{Reasons: []string{"Unhealthy"}, PodYoungerThan: config.Duration(5 * time.Minute)}
+	rec := func(reason string, since time.Time) *model.Record {
+		r := event("kube-system", reason, "Warning")
+		r.Time, r.PodSince = at, since
+		return r
+	}
+	cases := []struct {
+		name string
+		rec  *model.Record
+		want bool
+	}{
+		{"new pod", rec("Unhealthy", at.Add(-30*time.Second)), true},
+		{"just under the limit", rec("Unhealthy", at.Add(-5*time.Minute+time.Second)), true},
+		{"at the limit", rec("Unhealthy", at.Add(-5*time.Minute)), false},
+		{"old pod", rec("Unhealthy", at.Add(-time.Hour)), false},
+		{"event dated before the pod got its node", rec("Unhealthy", at.Add(time.Second)), true},
+		{"age not known", rec("Unhealthy", time.Time{}), false},
+		{"other conditions still count", rec("BackOff", at.Add(-30*time.Second)), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Matches(young, tc.rec); got != tc.want {
 				t.Errorf("Matches = %v, want %v", got, tc.want)
 			}
 		})

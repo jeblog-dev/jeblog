@@ -208,6 +208,7 @@ func (c *Crashes) observeContainer(pod *corev1.Pod, cs corev1.ContainerStatus, i
 			Node:      pod.Spec.NodeName,
 			Workload:  Workload(pod),
 			Labels:    pod.Labels,
+			PodSince:  Since(pod),
 			Reason:    term.Reason,
 			Message:   term.Message,
 			Crash: &model.Crash{
@@ -421,6 +422,18 @@ func readTail(r io.Reader, limit int) (string, error) {
 		}
 	}
 	return strings.ToValidUTF8(out, "�"), nil
+}
+
+// Since returns when the pod was assigned to its node or, for a pod that is
+// not assigned or does not say when it was, when it was created. A pod that
+// waited for a node to appear is as new on that node as the node is.
+func Since(pod *corev1.Pod) time.Time {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionTrue && !c.LastTransitionTime.IsZero() {
+			return c.LastTransitionTime.Time
+		}
+	}
+	return pod.CreationTimestamp.Time
 }
 
 // Workload names the controller a pod belongs to, as "Kind/name". Pods of a

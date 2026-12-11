@@ -165,6 +165,7 @@ func (e *Events) observe(ev *corev1.Event, startup bool) {
 				rec.Workload = Workload(pod)
 				rec.Labels = pod.Labels
 				rec.Node = pod.Spec.NodeName
+				rec.PodSince = Since(pod)
 			}
 		}
 	case "Node":

@@ -50,6 +50,12 @@ config:
   # - kinds: [event]
   #   reasons: [FailedScheduling]
   #   namespaces: [batch-*]
+  # The noise of a pod's first minutes, above all on a node that just joined:
+  # - kinds: [event]
+  #   reasons: [Unhealthy, FailedMount, NetworkNotReady, FailedCreatePodSandBox]
+  #   podYoungerThan: 5m
+  # - kinds: [event]
+  #   reasons: [InvalidDiskCapacity]
 
   sinks:
     - name: stdout

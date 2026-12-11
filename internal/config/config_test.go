@@ -432,6 +432,24 @@ lifecycle:
 	}
 }
 
+func TestParsePodYoungerThan(t *testing.T) {
+	cfg, err := Parse([]byte("sinks: [{name: out, type: stdout}]\nroutes: [{sinks: [out]}]\nignore: [{reasons: [Unhealthy], podYoungerThan: 5m}]"), env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Ignore[0].PodYoungerThan.D(); got != 5*time.Minute {
+		t.Errorf("podYoungerThan = %v, want 5m", got)
+	}
+	// On its own it is a condition: the entry is not one that matches everything.
+	if (Match{PodYoungerThan: Duration(time.Minute)}).IsZero() {
+		t.Error("a match with only podYoungerThan counts as empty")
+	}
+	_, err = Parse([]byte("sinks: [{name: out, type: stdout}]\nroutes: [{sinks: [out]}]\nignore: [{podYoungerThan: -5m}]"), env(nil))
+	if err == nil || !strings.Contains(err.Error(), "podYoungerThan") {
+		t.Errorf("error = %v, want the negative duration refused", err)
+	}
+}
+
 // The README says that config.example.yaml shows every option. This holds
 // the file to it: it loads, and it has every key the structs have.
 func TestExampleShowsEveryOption(t *testing.T) {

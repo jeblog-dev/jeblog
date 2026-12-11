@@ -217,12 +217,16 @@ type Match struct {
 	Reasons           []string          `json:"reasons"`           // globs, e.g. OOMKilled, BackOff
 	EventTypes        []string          `json:"eventTypes"`        // Warning, Normal
 	Labels            map[string]string `json:"labels"`            // pod labels, exact
+	// PodYoungerThan matches records about a pod that got to its node less
+	// than this long before the record's time.
+	PodYoungerThan Duration `json:"podYoungerThan"`
 }
 
 // IsZero reports whether the match has no conditions, and so matches everything.
 func (m Match) IsZero() bool {
 	return len(m.Kinds)+len(m.Namespaces)+len(m.ExcludeNamespaces)+len(m.Workloads)+
-		len(m.Pods)+len(m.Containers)+len(m.Reasons)+len(m.EventTypes)+len(m.Labels) == 0
+		len(m.Pods)+len(m.Containers)+len(m.Reasons)+len(m.EventTypes)+len(m.Labels) == 0 &&
+		m.PodYoungerThan == 0
 }
 
 // Sink types.
@@ -635,6 +639,9 @@ func (m Match) validate() error {
 				errs = append(errs, fmt.Errorf("match.%s: malformed pattern %q", field, p))
 			}
 		}
+	}
+	if m.PodYoungerThan < 0 {
+		errs = append(errs, errors.New("match.podYoungerThan: must not be negative"))
 	}
 	for _, w := range m.Workloads {
 		if !strings.Contains(w, "/") {

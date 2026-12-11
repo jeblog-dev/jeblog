@@ -47,8 +47,11 @@ type Record struct {
 	Node      string            `json:"node,omitempty"`
 	Workload  string            `json:"workload,omitempty"` // "Kind/name", e.g. "Deployment/checkout"
 	Labels    map[string]string `json:"labels,omitempty"`   // labels of the pod, when one is involved
-	Reason    string            `json:"reason,omitempty"`
-	Message   string            `json:"message,omitempty"`
+	// PodSince is when the pod was assigned to its node or, before that, when
+	// it was created. It is absent when no pod is involved or it is not known.
+	PodSince time.Time `json:"podSince,omitzero"`
+	Reason   string    `json:"reason,omitempty"`
+	Message  string    `json:"message,omitempty"`
 
 	Crash     *Crash     `json:"crash,omitempty"`
 	Event     *Event     `json:"event,omitempty"`

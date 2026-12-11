@@ -169,7 +169,8 @@ All the conditions of a `match` that are set must hold; a condition holds
 when any of its entries does. Entries of `namespaces`, `excludeNamespaces`,
 `workloads`, `pods`, `containers` and `reasons` are globs, where `*` matches
 anything except `/`. `kinds` and `eventTypes` take fixed values. None of
-these is case-sensitive; `labels` are matched exactly.
+these is case-sensitive; `labels` are matched exactly. `podYoungerThan` is a
+duration.
 
 | Condition | Example | Matches |
 | --- | --- | --- |
@@ -182,9 +183,33 @@ these is case-sensitive; `labels` are matched exactly.
 | `reasons` | `[OOMKilled]` | The termination reason of a crash, or the reason of an event. |
 | `eventTypes` | `[Warning]` | The type of an event. |
 | `labels` | `{tier: critical}` | Labels of the pod, exact match. |
+| `podYoungerThan` | `5m` | Records about a pod that got to its node less than this long before. |
 
 The top-level `ignore` list takes the same conditions and drops every record
 that matches one of its entries.
+
+#### A node that starts
+
+A node that joins the cluster produces a burst of warnings that mean nothing:
+the network plugin is not ready, volumes are not there yet, the first probes
+of the pods of every DaemonSet fail. `podYoungerThan` drops them without
+hiding the same warning about a pod that has been running for a while:
+
+```yaml
+ignore:
+  - kinds: [event]
+    reasons: [Unhealthy, FailedMount, NetworkNotReady, FailedCreatePodSandBox]
+    podYoungerThan: 5m
+  # Said once by every kubelet that starts, before it has measured the disk.
+  - kinds: [event]
+    reasons: [InvalidDiskCapacity]
+```
+
+The age of a pod is counted from when it was assigned to its node, so a pod
+that waited for a new node is new when it gets there; before that, from when
+it was created. It is taken at the time of the event. A pod that is still
+failing after five minutes is reported then, because its events keep coming.
+An event about a pod that jeblog cannot find is not dropped.
 
 ### Reports about jeblog itself
 

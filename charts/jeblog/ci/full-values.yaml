@@ -23,6 +23,10 @@ config:
       type: jsm
       jsm:
         apiKey: ${JSM_API_KEY}
+  ignore:
+    - kinds: [event]
+      reasons: [Unhealthy, FailedMount, NetworkNotReady]
+      podYoungerThan: 5m
   routes:
     - name: everything
       sinks: [stdout]
