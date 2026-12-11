@@ -80,6 +80,11 @@ jobs:
     permissions:
       contents: read
       packages: write
+      # For the statement of where the image comes from: a signing
+      # certificate for this run, and a place to keep the statement.
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -107,6 +112,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v7
+        id: build
         with:
           context: .
           # Pull requests only prove that the image builds.
@@ -117,6 +123,14 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # Signed build provenance, kept with the image in the registry:
+      # gh attestation verify oci://ghcr.io/<owner>/jeblog:<tag> --repo <owner>/jeblog
+      - uses: actions/attest@v4
+        if: github.event_name == 'push'
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
       - name: Move the tag dev
         if: github.event_name == 'push'
         env:

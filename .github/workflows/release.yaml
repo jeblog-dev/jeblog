@@ -131,6 +131,11 @@ jobs:
     permissions:
       contents: read
       packages: write
+      # For the statement of where the image comes from: a signing
+      # certificate for this run, and a place to keep the statement.
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -164,6 +169,7 @@ jobs:
           released=$(hack/image.sh released "ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION")
           echo "released=$released" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v7
+        id: build
         if: steps.registry.outputs.released != 'true'
         with:
           context: .
@@ -173,6 +179,15 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
+      # Signed build provenance, kept with the image in the registry. The
+      # tags that move later point at this same image, so it covers them. An
+      # image that an earlier run left behind was attested by that run.
+      - uses: actions/attest@v4
+        if: ${{ !inputs.dry_run && steps.registry.outputs.released != 'true' }}
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
   # Creating the release creates the tag, on the commit that was built. The
   # image tags that follow releases move after that, so a release that fails

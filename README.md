@@ -609,6 +609,14 @@ Development builds are pre-releases of the next version, so they sort where
 they belong (`1.2.3` < `1.2.4-dev.5.g0a1b2c3` < `1.2.4`), and tools that
 follow version ranges leave them alone unless told otherwise.
 
+Every image comes with a signed statement of which commit and which workflow
+of this repository built it. To check one, with the
+[GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify oci://ghcr.io/jeblog-dev/jeblog:1.2.3 --repo jeblog-dev/jeblog
+```
+
 ### The chart
 
 The chart has a version of its own, and a new one is published only when the
