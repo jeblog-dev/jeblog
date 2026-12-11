@@ -2,12 +2,19 @@
 # Computes jeblog versions from the git tags reachable from HEAD.
 #
 #   hack/version.sh dev
-#       The version of a development build of HEAD: a semver pre-release of
-#       the next version, with the number of commits since the last tag and
-#       the commit.
+#       The version of the image that has the code of HEAD. It goes by the
+#       newest commit that changed what the image is built from ($SOURCES
+#       below, without the tests), not by HEAD itself, so it moves when the
+#       image would change and only then: a commit to the documentation or
+#       to the chart leaves it where it is.
+#       It is a semver pre-release of the next version, with the number of
+#       commits from the last tag to that commit, and that commit.
 #         last tag v1.2.3       ->  1.2.4-dev.5.g0a1b2c3
 #         last tag v1.3.0-rc.1  ->  1.3.0-rc.1.dev.5.g0a1b2c3
 #         no tags               ->  0.1.0-dev.5.g0a1b2c3
+#       When nothing of it changed since the last tag, the release of that
+#       tag is the image with this code, and its version is printed.
+#         last tag v1.2.3, the same code  ->  1.2.3
 #       Each sorts after the tag it follows and before the next release. The
 #       commit carries a "g" so that it is never read as a number.
 #       That order is why release candidates are the only pre-releases: "dev"
@@ -53,6 +60,10 @@ ANY='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$
 # The first release, when nothing says otherwise.
 FIRST=0.1.0
 
+# What the image is built from: everything the Dockerfile copies, and the
+# Dockerfile. Keep the two in step.
+SOURCES="Dockerfile go.mod go.sum cmd internal"
+
 die() { echo "version.sh: $*" >&2; exit 1; }
 
 # Tells whether a version that was handed in has the form of $ANY. Not with
@@ -90,12 +101,22 @@ latest_full=$(tags "$FULL" | head -n 1)
 
 case "${1:-}" in
   dev)
-    sha=$(git rev-parse --short=7 HEAD)
+    top=$(git rev-parse --show-toplevel)
+    # Tests are compiled into nothing that ships. A repository without any
+    # of the sources goes by HEAD.
+    # shellcheck disable=SC2086 # the list is meant to be split
+    source=$(git -C "$top" rev-list -1 HEAD -- $SOURCES ':(exclude)*_test.go')
+    source=${source:-$(git rev-parse HEAD)}
+    sha=$(git rev-parse --short=7 "$source")
     if [ -z "$latest" ]; then
-      echo "$FIRST-dev.$(git rev-list --count HEAD).g$sha"
+      echo "$FIRST-dev.$(git rev-list --count "$source").g$sha"
       exit 0
     fi
-    count=$(git rev-list --count "$latest..HEAD")
+    if git merge-base --is-ancestor "$source" "$latest"; then
+      echo "${latest#v}"
+      exit 0
+    fi
+    count=$(git rev-list --count "$latest..$source")
     version=${latest#v}
     case "$version" in
       *-*) echo "$version.dev.$count.g$sha" ;;

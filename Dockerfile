@@ -7,6 +7,9 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
 WORKDIR /src
+# What is copied here is what the image is built from. hack/version.sh has
+# the same list (SOURCES): the version of a development build moves when one
+# of these changes, and CI builds an image only then.
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY cmd cmd

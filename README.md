@@ -602,12 +602,15 @@ are worked out from the git tags, so nobody has to remember what comes next.
 | `1.2.3` | A release. Never rebuilt. | Production. |
 | `1.2`, `1`, `latest` | The newest release of that line. They move, and only forward: a fix for an older line (`1.2.4` after `1.3.0`) moves `1.2` and nothing else. | Following a line without pinning. |
 | `1.3.0-rc.1` | A release candidate. Moves nothing. | Trying the next release. |
-| `1.2.4-dev.5.g0a1b2c3` | Every commit on `master`: the fifth commit after `1.2.3`, commit `0a1b2c3`. | Testing one particular change. |
-| `dev` | The newest commit on `master`. It moves. | Always running the latest build. |
+| `1.2.4-dev.5.g0a1b2c3` | Every commit on `master` that changes the code: the fifth commit after `1.2.3`, commit `0a1b2c3`. | Testing one particular change. |
+| `dev` | The newest of those. It moves. | Always running the latest build. |
 
 Development builds are pre-releases of the next version, so they sort where
 they belong (`1.2.3` < `1.2.4-dev.5.g0a1b2c3` < `1.2.4`), and tools that
-follow version ranges leave them alone unless told otherwise.
+follow version ranges leave them alone unless told otherwise. An image is
+built only when it would differ from the last one: a commit that changes the
+documentation, the chart or a test builds nothing, and the newest image stays
+the one to run.
 
 Every image comes with a signed statement of which commit and which workflow
 of this repository built it. To check one, with the

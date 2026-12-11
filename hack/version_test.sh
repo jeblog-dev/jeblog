@@ -54,7 +54,7 @@ check "second candidate"                "0.1.0-rc.2"        release auto rc
 check "still no release to patch"       "version.sh: there is no release to add a patch to yet; the first one is 0.1.0 (auto, minor) or 1.0.0 (major)" release patch
 
 git tag v0.1.0
-check "dev build on a tagged commit"    "0.1.1-dev.0.gSHA"  dev
+check "the code of a tagged commit is that release" "0.1.0" dev
 commit four; commit five
 check "dev build after a release"       "0.1.1-dev.2.gSHA"  dev
 check "next release"                    "0.1.1"             release
@@ -92,7 +92,7 @@ check "other tags are ignored"          "0.10.1"            release
 # such a tag, so only release candidates count as pre-releases.
 git tag v0.10.1-beta.1; git tag v0.11.0-alpha
 check "other pre-releases are ignored"  "0.10.1"            release
-check "dev ignores other pre-releases"  "0.10.1-dev.0.gSHA" dev
+check "dev ignores other pre-releases"  "0.10.0"            dev
 
 # A tag on another branch is not part of this history.
 git checkout --quiet -b side
@@ -100,7 +100,7 @@ commit side
 git tag v5.0.0
 git checkout --quiet master
 check "tags of other branches are ignored" "0.10.1"         release
-check "dev ignores other branches"      "0.10.1-dev.0.gSHA" dev
+check "dev ignores other branches"      "0.10.0"            dev
 # But a candidate number taken anywhere is not reused.
 git tag v0.11.0-rc.1 side
 check "candidate numbers are global"    "0.11.0-rc.2"       release minor rc
@@ -194,6 +194,73 @@ git checkout --quiet master
 git merge --quiet --no-ff -m "merge the branch" branch
 grep -q 'appVersion: 1.2.4' charts/jeblog/Chart.yaml || { echo "FAIL  the merge did not keep the chart of the branch"; failed=1; }
 check "a merge that takes one side moves the version forward" "0.1.6" chart
+
+# The version of a development build goes by what the image is built from.
+same() { # same <description> <expected> <actual>
+  if [ "$2" = "$3" ]; then
+    echo "ok    $1"
+  else
+    echo "FAIL  $1: got \"$3\", want \"$2\""
+    failed=1
+  fi
+}
+change() { # change <file> <message>
+  mkdir -p "$(dirname "$1")"
+  echo "$2" >> "$1"
+  git add "$1"
+  git commit --quiet -m "$2"
+}
+dev() { "$script" dev 2>&1; }
+
+repo
+change cmd/jeblog/main.go "code"
+code=$(git rev-parse --short=7 HEAD)
+same "a dev build names the commit that changed the code" "0.1.0-dev.1.g$code" "$(dev)"
+change README.md "documentation"
+same "documentation leaves the version alone" "0.1.0-dev.1.g$code" "$(dev)"
+change charts/jeblog/values.yaml "chart"
+change .github/workflows/ci.yaml "workflow"
+change hack/version.sh "script"
+same "so do the chart, the workflows and the scripts" "0.1.0-dev.1.g$code" "$(dev)"
+change internal/sink/sink_test.go "test"
+same "and a test, which is compiled into nothing that ships" "0.1.0-dev.1.g$code" "$(dev)"
+same "from any directory" "0.1.0-dev.1.g$code" "$(cd charts/jeblog && dev)"
+change internal/sink/sink.go "more code"
+same "a change of the code moves it, counting every commit" "0.1.0-dev.7.g$(git rev-parse --short=7 HEAD)" "$(dev)"
+change go.mod "module"
+same "so does a dependency" "0.1.0-dev.8.g$(git rev-parse --short=7 HEAD)" "$(dev)"
+change go.sum "sums"
+same "and its checksum" "0.1.0-dev.9.g$(git rev-parse --short=7 HEAD)" "$(dev)"
+change Dockerfile "image"
+same "and the Dockerfile" "0.1.0-dev.10.g$(git rev-parse --short=7 HEAD)" "$(dev)"
+
+change README.md "release notes"
+git tag v0.1.0
+same "the release has the code of its commit" "0.1.0" "$(dev)"
+change README.md "more documentation"
+same "and of the commits after it that change nothing of the image" "0.1.0" "$(dev)"
+change cmd/jeblog/main.go "fix"
+fix=$(git rev-parse --short=7 HEAD)
+same "the first change after a release" "0.1.1-dev.2.g$fix" "$(dev)"
+change README.md "about the fix"
+same "stays while only the documentation changes" "0.1.1-dev.2.g$fix" "$(dev)"
+git tag v0.2.0-rc.1
+same "a candidate has the code of its commit too" "0.2.0-rc.1" "$(dev)"
+change internal/watch/pods.go "feature"
+feature=$(git rev-parse --short=7 HEAD)
+change README.md "about the feature"
+same "a dev build after a candidate" "0.2.0-rc.1.dev.1.g$feature" "$(dev)"
+
+# A branch that changed the code, merged: the version is that of its change.
+git checkout --quiet -b work
+change internal/route/route.go "on a branch"
+branch=$(git rev-parse --short=7 HEAD)
+git checkout --quiet master
+change README.md "meanwhile"
+git merge --quiet --no-ff --no-edit work
+same "a merged change moves it" "0.2.0-rc.1.dev.3.g$branch" "$(dev)"
+change README.md "after the merge"
+same "and what follows the merge leaves it" "0.2.0-rc.1.dev.3.g$branch" "$(dev)"
 
 repo
 commit one

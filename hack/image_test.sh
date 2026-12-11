@@ -105,6 +105,23 @@ git checkout --quiet -b side "$one"
 side=$(commit side)
 git checkout --quiet --detach "$two"
 
+# A development build. HEAD is the second commit of three.
+check "a development build that is not in the registry is needed" "true" "$("$script" needed "$image" "0.1.0-dev.2.g${two:0:7}" 2>&1)"
+push "0.1.0-dev.2.g${two:0:7}" "$two"
+check "one that is there is not" "false" "$("$script" needed "$image" "0.1.0-dev.2.g${two:0:7}" 2>&1)"
+check "nor is one after a candidate that is there" "true" "$("$script" needed "$image" "0.2.0-rc.1.dev.2.g${two:0:7}" 2>&1)"
+check "the code of a release needs no build, whatever the registry has" "false" "$("$script" needed "$image" 7.7.7 2>&1)"
+check "nor does that of a candidate" "false" "$("$script" needed "$image" 7.7.7-rc.1 2>&1)"
+# In a pull request the question is whether it changes the image.
+check "a pull request that brings the change needs a build" "true" "$("$script" needed "$image" "0.1.0-dev.2.g${two:0:7}" "$one" 2>&1)"
+check "one that is based on the change does not" "false" "$("$script" needed "$image" "0.1.0-dev.2.g${two:0:7}" "$two" 2>&1)"
+check "nor one that is based on something later" "false" "$("$script" needed "$image" "0.1.0-dev.2.g${two:0:7}" "$three" 2>&1)"
+push "0.1.0-dev.3.g${three:0:7}" "$three"
+check "the registry is not asked for a pull request" "true" "$("$script" needed "$image" "0.1.0-dev.3.g${three:0:7}" "$two" 2>&1)"
+check "a commit nobody knows counts as a change" "true" "$("$script" needed "$image" "0.1.0-dev.2.g0123456" "$two" 2>&1)"
+check "a release needs no build in a pull request either" "false" "$("$script" needed "$image" 7.7.7 "$one" 2>&1)"
+check "needed wants an image and a version" "1" "$("$script" needed "$image" >/dev/null 2>&1; echo $?)"
+
 # A release.
 check "a version that is not in the registry has to be built" "false" "$("$script" released "$image:1.2.3" 2>&1)"
 push 1.2.3 "$two"
@@ -155,7 +172,7 @@ push dev unlabelled
 check "and one that does not say what it was built from" "$two" "$(at dev)"
 
 check "an unknown command is refused" \
-  "image.sh: usage: image.sh released <image:version> | image.sh tag <image> <version> <tag>... | image.sh follow <image> <version> <tag>" \
+  "image.sh: usage: image.sh needed <image> <version> [<base>] | image.sh released <image:version> | image.sh tag <image> <version> <tag>... | image.sh follow <image> <version> <tag>" \
   "$("$script" push x 2>&1 || true)"
 
 exit $failed

@@ -2,6 +2,16 @@
 # Looks after the image tags in the registry, for the workflows. Needs docker
 # with buildx, logged in to the registry.
 #
+#   hack/image.sh needed <image> <version> [<base>]
+#       Tells whether the image of a development build has to be built, for
+#       the version that hack/version.sh dev prints. That version names the
+#       newest commit that changed what the image is built from, so it stays
+#       the same while the image would. Prints "false" for the version of a
+#       release: the release is the image with this code. Otherwise asks the
+#       registry, and prints "true" when the version is not there. With the
+#       commit a pull request is based on, the registry is not asked: prints
+#       "true" when the pull request changes what the image is built from.
+#
 #   hack/image.sh released <image:version>
 #       Tells whether a release still has to be built. Prints "false" when
 #       the version is not in the registry, and "true" when it is and was
@@ -26,7 +36,7 @@ set -euo pipefail
 
 die() { echo "image.sh: $*" >&2; exit 1; }
 
-usage="usage: image.sh released <image:version> | image.sh tag <image> <version> <tag>... | image.sh follow <image> <version> <tag>"
+usage="usage: image.sh needed <image> <version> [<base>] | image.sh released <image:version> | image.sh tag <image> <version> <tag>... | image.sh follow <image> <version> <tag>"
 
 # The configuration of an image, as JSON; fails when the image is not there.
 inspect() { docker buildx imagetools inspect "$1" --format '{{json .Image}}' 2>/dev/null; }
@@ -38,6 +48,37 @@ revision() {
 }
 
 case "${1:-}" in
+  needed)
+    [ $# -eq 3 ] || [ $# -eq 4 ] || die "$usage"
+    image=$2
+    version=$3
+    base=${4:-}
+    case "$version" in
+      *dev.*.g*) ;;
+      *)
+        echo false
+        exit 0
+        ;;
+    esac
+    if [ -n "$base" ]; then
+      # The commit the version names is in the base: the change is not in
+      # the pull request. A commit that cannot be found counts as a change.
+      if git merge-base --is-ancestor "${version##*.g}" "$base" 2>/dev/null; then
+        echo false
+      else
+        echo true
+      fi
+      exit 0
+    fi
+    # A registry that cannot be asked counts as one without the image:
+    # building a development build a second time does no harm.
+    if inspect "$image:$version" >/dev/null; then
+      echo false
+    else
+      echo true
+    fi
+    ;;
+
   released)
     [ $# -eq 2 ] || die "$usage"
     # A registry that cannot be asked counts as one without the image: the
