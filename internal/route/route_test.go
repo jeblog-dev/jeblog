@@ -102,6 +102,41 @@ func TestMatchesPodYoungerThan(t *testing.T) {
 	}
 }
 
+// An event that has just begun can be told from one that keeps occurring.
+func TestMatchesEventYoungerThan(t *testing.T) {
+	at := time.Date(2026, 12, 11, 17, 31, 0, 0, time.UTC)
+	young := config.Match{Reasons: []string{"FailedGetResourceMetric"}, EventYoungerThan: config.Duration(5 * time.Minute)}
+	rec := func(reason string, first time.Time) *model.Record {
+		r := event("apps", reason, "Warning")
+		r.Time, r.Event.FirstSeen = at, first
+		return r
+	}
+	undated := rec("FailedGetResourceMetric", time.Time{})
+	crashed := crash("apps", "Deployment/x", "c", "FailedGetResourceMetric")
+	crashed.Time = at
+	cases := []struct {
+		name string
+		rec  *model.Record
+		want bool
+	}{
+		{"first occurrence", rec("FailedGetResourceMetric", at), true},
+		{"going on for a minute", rec("FailedGetResourceMetric", at.Add(-time.Minute)), true},
+		{"just under the limit", rec("FailedGetResourceMetric", at.Add(-5*time.Minute+time.Second)), true},
+		{"going on for five minutes", rec("FailedGetResourceMetric", at.Add(-5*time.Minute)), false},
+		{"going on for an hour", rec("FailedGetResourceMetric", at.Add(-time.Hour)), false},
+		{"no first occurrence known", undated, false},
+		{"not an event", crashed, false},
+		{"other conditions still count", rec("BackOff", at), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Matches(young, tc.rec, time.UTC); got != tc.want {
+				t.Errorf("Matches = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // Hours go by the time of the record in the time zone of the configuration.
 func TestMatchesHours(t *testing.T) {
 	warsaw, err := time.LoadLocation("Europe/Warsaw")

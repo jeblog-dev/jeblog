@@ -60,6 +60,13 @@ config:
   #   podYoungerThan: 5m
   # - kinds: [event]
   #   reasons: [InvalidDiskCapacity]
+  # And of a node that goes away; the second entry only until the event has
+  # been occurring for five minutes:
+  # - kinds: [event]
+  #   reasons: [NodeShutdown, FailedDaemonPod]
+  # - kinds: [event]
+  #   reasons: [Unhealthy, FailedGetResourceMetric, FailedComputeMetricsReplicas]
+  #   eventYoungerThan: 5m
 
   sinks:
     - name: stdout

@@ -448,6 +448,19 @@ func TestParsePodYoungerThan(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "podYoungerThan") {
 		t.Errorf("error = %v, want the negative duration refused", err)
 	}
+
+	// The same for the age of an event.
+	cfg, err = Parse([]byte("sinks: [{name: out, type: stdout}]\nroutes: [{sinks: [out]}]\nignore: [{eventYoungerThan: 5m}]"), env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := cfg.Ignore[0]; m.EventYoungerThan.D() != 5*time.Minute || m.IsZero() {
+		t.Errorf("ignore[0] = %+v, want eventYoungerThan of 5m", m)
+	}
+	_, err = Parse([]byte("sinks: [{name: out, type: stdout}]\nroutes: [{sinks: [out]}]\nignore: [{eventYoungerThan: -5m}]"), env(nil))
+	if err == nil || !strings.Contains(err.Error(), "eventYoungerThan") {
+		t.Errorf("error = %v, want the negative duration refused", err)
+	}
 }
 
 // The README says that config.example.yaml shows every option. This holds

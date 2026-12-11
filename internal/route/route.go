@@ -102,6 +102,13 @@ func Matches(m config.Match, rec *model.Record, loc *time.Location) bool {
 			return false
 		}
 	}
+	if limit := m.EventYoungerThan.D(); limit > 0 {
+		// Only an event has a first occurrence, and one that does not say
+		// when it was is not taken for new.
+		if rec.Event == nil || rec.Event.FirstSeen.IsZero() || rec.Time.Sub(rec.Event.FirstSeen) >= limit {
+			return false
+		}
+	}
 	if len(m.Hours)+len(m.ExcludeHours) > 0 {
 		// The time of the record, like the age of the pod above: what
 		// happened at night is a night-time record, whenever it is delivered.

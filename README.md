@@ -175,8 +175,9 @@ All the conditions of a `match` that are set must hold; a condition holds
 when any of its entries does. Entries of `namespaces`, `excludeNamespaces`,
 `workloads`, `pods`, `containers` and `reasons` are globs, where `*` matches
 anything except `/`. `kinds` and `eventTypes` take fixed values. None of
-these is case-sensitive; `labels` and `annotations` are matched exactly. `podYoungerThan` is a
-duration; `hours` and `excludeHours` are described [below](#by-the-time-of-day).
+these is case-sensitive; `labels` and `annotations` are matched exactly.
+`podYoungerThan` and `eventYoungerThan` are durations; `hours` and
+`excludeHours` are described [below](#by-the-time-of-day).
 
 | Condition | Example | Matches |
 | --- | --- | --- |
@@ -191,6 +192,7 @@ duration; `hours` and `excludeHours` are described [below](#by-the-time-of-day).
 | `labels` | `{tier: critical}` | Labels of the pod, exact match. |
 | `annotations` | `{example.com/team: payments}` | Annotations of the pod, exact match. |
 | `podYoungerThan` | `5m` | Records about a pod that got to its node less than this long before. |
+| `eventYoungerThan` | `5m` | Events that first occurred less than this long before: those that have not been going on for long. |
 | `hours` | `["Mon-Fri 09:00-17:00"]` | Records from these parts of the week. |
 | `excludeHours` | `["Mon-Fri 09:00-17:00"]` | Records from any other time. |
 
@@ -301,12 +303,15 @@ UTC when it is not set; daylight saving time is followed. What counts is when
 the crash or the event happened, not when it is delivered. Public holidays
 are not known to jeblog.
 
-#### A node that starts
+#### Nodes that come and go
 
-A node that joins the cluster produces a burst of warnings that mean nothing:
-the network plugin is not ready, volumes are not there yet, the first probes
-of the pods of every DaemonSet fail. `podYoungerThan` drops them without
-hiding the same warning about a pod that has been running for a while:
+Under an autoscaler nodes join and leave all day, and each time the cluster
+produces a burst of warnings that mean nothing. Two conditions drop them
+without hiding the same warning when it is a real one.
+
+A node that joins: the network plugin is not ready, volumes are not there
+yet, the first probes of the pods of every DaemonSet fail. `podYoungerThan`
+takes these only about a pod that has just got to its node:
 
 ```yaml
 ignore:
@@ -323,6 +328,35 @@ that waited for a new node is new when it gets there; before that, from when
 it was created. It is taken at the time of the event. A pod that is still
 failing after five minutes is reported then, because its events keep coming.
 An event about a pod that jeblog cannot find is not dropped.
+
+A node that leaves: its pods are turned away, the pods of the DaemonSets are
+cleaned up, probes fail while pods shut down, and the autoscalers of the
+workloads have no metrics for the pods that replace them. The first kind
+never means anything. The second kind does when it goes on, and
+`eventYoungerThan` takes it only until then:
+
+```yaml
+ignore:
+  - kinds: [event]
+    reasons: [NodeShutdown, FailedDaemonPod]
+  - kinds: [event]
+    reasons: [Unhealthy, FailedGetResourceMetric, FailedComputeMetricsReplicas]
+    eventYoungerThan: 5m
+  # With Karpenter: what it says about a node it is replacing. A drain that
+  # is still failing after a quarter of an hour is worth a look.
+  - kinds: [event]
+    reasons: [InstanceTerminating, TerminationGracePeriodExpiring]
+  - kinds: [event]
+    reasons: [FailedDraining, DeletingNodeFailed]
+    eventYoungerThan: 15m
+```
+
+Kubernetes counts the repeats of an event and remembers when it first
+occurred; `eventYoungerThan` compares that with the occurrence at hand. An
+autoscaler that has had no metrics for five minutes is reported at its next
+attempt; one that recovered in the meantime never is. A container that is
+restarted because its liveness probe fails is reported as a crash whatever
+happens to the `Unhealthy` events.
 
 ### Reports about jeblog itself
 

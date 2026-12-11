@@ -56,6 +56,16 @@ ignore:
   # Said once by every kubelet that starts, before it has measured the disk.
   - kinds: [event]
     reasons: [InvalidDiskCapacity]
+  # A node that goes away, as nodes do under an autoscaler: its pods are
+  # turned away and the pods of the DaemonSets are cleaned up.
+  - kinds: [event]
+    reasons: [NodeShutdown, FailedDaemonPod]
+  # What comes with it and matters only when it goes on: probes that fail
+  # while a pod shuts down, an autoscaler without metrics for pods that have
+  # just started. Dropped until the event has been occurring for five minutes.
+  - kinds: [event]
+    reasons: [Unhealthy, FailedGetResourceMetric, FailedComputeMetricsReplicas]
+    eventYoungerThan: 5m
 
 sinks:
   # One JSON object per line on stdout, for Loki, Elasticsearch and the like.
