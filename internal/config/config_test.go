@@ -478,6 +478,16 @@ func TestParsePodYoungerThan(t *testing.T) {
 		t.Errorf("error = %v, want the negative duration refused", err)
 	}
 
+	// A part of a message that is empty would match all of them.
+	_, err = Parse([]byte("sinks: [{name: out, type: stdout}]\nroutes: [{sinks: [out]}]\nignore: [{messageContains: [\"pull QPS exceeded\", \" \"]}]"), env(nil))
+	if err == nil || !strings.Contains(err.Error(), "messageContains") {
+		t.Errorf("error = %v, want the empty part refused", err)
+	}
+	cfg, err = Parse([]byte("sinks: [{name: out, type: stdout}]\nroutes: [{sinks: [out]}]\nignore: [{messageContains: [\"pull QPS exceeded\"]}]"), env(nil))
+	if err != nil || len(cfg.Ignore[0].MessageContains) != 1 || cfg.Ignore[0].IsZero() {
+		t.Errorf("messageContains: %+v, %v", cfg, err)
+	}
+
 	// The same for the age of an event.
 	cfg, err = Parse([]byte("sinks: [{name: out, type: stdout}]\nroutes: [{sinks: [out]}]\nignore: [{eventYoungerThan: 5m}]"), env(nil))
 	if err != nil {

@@ -188,6 +188,7 @@ these is case-sensitive; `labels` and `annotations` are matched exactly.
 | `pods` | `[checkout-*]` | The pod name. |
 | `containers` | `[app]` | The container name. |
 | `reasons` | `[OOMKilled]` | The termination reason of a crash, or the reason of an event. |
+| `messageContains` | `["pull QPS exceeded"]` | Records whose message has one of these in it, in any case. |
 | `eventTypes` | `[Warning]` | The type of an event. |
 | `labels` | `{tier: critical}` | Labels of the pod, exact match. |
 | `annotations` | `{example.com/team: payments}` | Annotations of the pod, exact match. |
@@ -342,6 +343,18 @@ ignore:
     podYoungerThan: 5m
 ```
 
+A fresh node also pulls the images of all its pods at once, and the kubelet
+holds some of the pulls back. It tries again by itself, so the event says
+nothing; the reason, `Failed`, is that of every failed pull, and the message
+tells this one apart:
+
+```yaml
+ignore:
+  - kinds: [event]
+    reasons: [Failed]
+    messageContains: ["pull QPS exceeded"]
+```
+
 A node that leaves: its pods are turned away, the pods of the DaemonSets are
 cleaned up, probes fail while pods shut down, and the autoscalers of the
 workloads have no metrics for the pods that replace them. The first kind
@@ -370,6 +383,19 @@ autoscaler that has had no metrics for five minutes is reported at its next
 attempt; one that recovered in the meantime never is. A container that is
 restarted because its liveness probe fails is reported as a crash whatever
 happens to the `Unhealthy` events.
+
+What is left after that is not passing. An event that has been counted
+thirty times is a condition, not a blip: an autoscaler that keeps saying it
+has no metrics has pods that are not ready, or a metrics server that does not
+see them. Either that is worth fixing, or it is a state you know and accept.
+Then name what it is about and drop it for good:
+
+```yaml
+ignore:
+  - kinds: [event]
+    workloads: [HorizontalPodAutoscaler/keda-hpa-*]
+    reasons: [FailedGetResourceMetric, FailedComputeMetricsReplicas]
+```
 
 ### Reports about jeblog itself
 

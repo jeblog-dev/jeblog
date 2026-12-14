@@ -228,6 +228,7 @@ type Match struct {
 	Pods              []string          `json:"pods"`              // globs
 	Containers        []string          `json:"containers"`        // globs
 	Reasons           []string          `json:"reasons"`           // globs, e.g. OOMKilled, BackOff
+	MessageContains   []string          `json:"messageContains"`   // parts of the message, in any case
 	EventTypes        []string          `json:"eventTypes"`        // Warning, Normal
 	Labels            map[string]string `json:"labels"`            // pod labels, exact
 	Annotations       map[string]string `json:"annotations"`       // pod annotations, exact
@@ -258,7 +259,7 @@ func (m Match) IsZero() bool {
 	return len(m.Kinds)+len(m.Namespaces)+len(m.ExcludeNamespaces)+len(m.Workloads)+
 		len(m.Pods)+len(m.Containers)+len(m.Reasons)+len(m.EventTypes)+len(m.Labels) == 0 &&
 		m.PodYoungerThan == 0 && m.EventYoungerThan == 0 &&
-		len(m.Hours)+len(m.ExcludeHours)+len(m.Annotations) == 0
+		len(m.Hours)+len(m.ExcludeHours)+len(m.Annotations)+len(m.MessageContains) == 0
 }
 
 // Sink types.
@@ -678,6 +679,11 @@ func (m Match) validate() error {
 			if _, err := path.Match(p, ""); err != nil {
 				errs = append(errs, fmt.Errorf("match.%s: malformed pattern %q", field, p))
 			}
+		}
+	}
+	for _, part := range m.MessageContains {
+		if strings.TrimSpace(part) == "" {
+			errs = append(errs, errors.New("match.messageContains: an empty entry would match every message"))
 		}
 	}
 	if m.PodYoungerThan < 0 {

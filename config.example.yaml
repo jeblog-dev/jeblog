@@ -56,6 +56,12 @@ ignore:
   # Said once by every kubelet that starts, before it has measured the disk.
   - kinds: [event]
     reasons: [InvalidDiskCapacity]
+  # A fresh node pulls the images of all its pods at once and the kubelet
+  # holds some of them back. It tries again by itself. messageContains takes
+  # a record by what its message says, in any case.
+  - kinds: [event]
+    reasons: [Failed]
+    messageContains: ["pull QPS exceeded"]
   # A pod that waits for the autoscaler to bring a node. One that has no node
   # counts from when it was created: still waiting after five minutes, it is
   # reported.

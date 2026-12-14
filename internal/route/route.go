@@ -79,6 +79,9 @@ func Matches(m config.Match, rec *model.Record, loc *time.Location) bool {
 	if len(m.Reasons) > 0 && !globAny(m.Reasons, rec.Reason) {
 		return false
 	}
+	if len(m.MessageContains) > 0 && !containsAny(m.MessageContains, rec.Message) {
+		return false
+	}
 	if len(m.EventTypes) > 0 {
 		if rec.Event == nil || !equalsAny(m.EventTypes, rec.Event.Type) {
 			return false
@@ -126,6 +129,17 @@ func Matches(m config.Match, rec *model.Record, loc *time.Location) bool {
 func during(hours []config.Hours, at time.Time) bool {
 	for _, h := range hours {
 		if h.Contains(at) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsAny reports whether v has one of the parts in it, in any case.
+func containsAny(parts []string, v string) bool {
+	v = strings.ToLower(v)
+	for _, p := range parts {
+		if strings.Contains(v, strings.ToLower(p)) {
 			return true
 		}
 	}

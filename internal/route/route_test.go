@@ -20,6 +20,12 @@ func event(ns, reason, typ string) *model.Record {
 		Event: &model.Event{Type: typ, Object: "Pod/pod-1"}}
 }
 
+func said(reason, message string) *model.Record {
+	rec := event("shop", reason, "Warning")
+	rec.Message = message
+	return rec
+}
+
 func annotated(key, value string) *model.Record {
 	rec := crash("shop", "Deployment/checkout", "c", "Error")
 	rec.Annotations = map[string]string{key: value}
@@ -59,6 +65,12 @@ func TestMatches(t *testing.T) {
 		{"annotations miss", config.Match{Annotations: map[string]string{"example.com/team": "payments"}}, annotated("example.com/team", "shop"), false},
 		{"annotations on record without annotations", config.Match{Annotations: map[string]string{"example.com/team": "payments"}}, crash("shop", "", "c", "Error"), false},
 		{"annotations are not labels", config.Match{Annotations: map[string]string{"app": "checkout"}}, crash("shop", "", "c", "Error"), false},
+		{"message", config.Match{MessageContains: []string{"pull QPS exceeded"}}, said("Failed", `Failed to pull image "registry.example/shop/checkout:1.2": pull QPS exceeded`), true},
+		{"message in any case", config.Match{MessageContains: []string{"PULL qps"}}, said("Failed", "Failed to pull image: pull QPS exceeded"), true},
+		{"message, any of the parts", config.Match{MessageContains: []string{"no such host", "QPS exceeded"}}, said("Failed", "Failed to pull image: pull QPS exceeded"), true},
+		{"message miss", config.Match{MessageContains: []string{"pull QPS exceeded"}}, said("Failed", "Failed to pull image: not found"), false},
+		{"message on a record without one", config.Match{MessageContains: []string{"pull QPS exceeded"}}, event("shop", "Failed", "Warning"), false},
+		{"message and reason", config.Match{Reasons: []string{"BackOff"}, MessageContains: []string{"pull QPS exceeded"}}, said("Failed", "Failed to pull image: pull QPS exceeded"), false},
 		{"all conditions must hold", config.Match{Namespaces: []string{"shop"}, Reasons: []string{"OOMKilled"}}, crash("shop", "", "c", "Error"), false},
 	}
 	for _, tc := range cases {
