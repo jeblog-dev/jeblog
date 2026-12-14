@@ -3,6 +3,27 @@ entries:
   jeblog:
   - apiVersion: v2
     appVersion: dev
+    created: "2026-12-14T18:05:05.639350225Z"
+    description: Watches Kubernetes for crashed containers and events, and delivers
+      them with the last log lines to Slack, email, Opsgenie or your log pipeline.
+    digest: f86ec26b5de2396a589b2ed26b85be56a480db80440ba865a80ca5dc36522326
+    home: https://github.com/jeblog-dev/jeblog
+    keywords:
+    - monitoring
+    - logs
+    - crash
+    - events
+    - slack
+    - opsgenie
+    name: jeblog
+    sources:
+    - https://github.com/jeblog-dev/jeblog
+    type: application
+    urls:
+    - https://jeblog-dev.github.io/jeblog/jeblog-0.1.6.tgz
+    version: 0.1.6
+  - apiVersion: v2
+    appVersion: dev
     created: "2026-12-11T17:20:22.003033022Z"
     description: Watches Kubernetes for crashed containers and events, and delivers
       them with the last log lines to Slack, email, Opsgenie or your log pipeline.
@@ -106,4 +127,4 @@ entries:
     urls:
     - https://jeblog-dev.github.io/jeblog/jeblog-0.1.1.tgz
     version: 0.1.1
-generated: "2026-12-11T17:20:22.001501748Z"
+generated: "2026-12-14T18:05:05.637904428Z"
