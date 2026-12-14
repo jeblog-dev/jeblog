@@ -502,6 +502,37 @@ func TestParsePodYoungerThan(t *testing.T) {
 	}
 }
 
+func TestParseEventFewerThan(t *testing.T) {
+	parse := func(condition string) (*Config, error) {
+		return Parse([]byte("sinks: [{name: out, type: stdout}]\nroutes: [{sinks: [out]}]\nignore: [{eventFewerThan: "+condition+"}]"), env(nil))
+	}
+	cfg, err := parse("{count: 8, within: 5m}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := cfg.Ignore[0]; m.EventFewerThan != (Frequency{Count: 8, Within: Duration(5 * time.Minute)}) || m.IsZero() {
+		t.Errorf("ignore[0] = %+v, want fewer than 8 within 5m", m)
+	}
+	if _, err := parse("{count: 1000, within: 1h}"); err != nil {
+		t.Errorf("the most that can be asked for is refused: %v", err)
+	}
+	for condition, want := range map[string]string{
+		"{within: 5m}":              "eventFewerThan.count",
+		"{count: 8}":                "eventFewerThan.within",
+		"{count: 1, within: 5m}":    "eventFewerThan.count",
+		"{count: -8, within: 5m}":   "eventFewerThan.count",
+		"{count: 1001, within: 5m}": "eventFewerThan.count",
+		"{count: 8, within: -5m}":   "eventFewerThan.within",
+		"{count: 8, within: 61m}":   "eventFewerThan.within",
+		"{count: 8, in: 5m}":        "in",
+		"8":                         "eventFewerThan",
+	} {
+		if _, err := parse(condition); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("eventFewerThan: %s: got %v, want an error about %s", condition, err, want)
+		}
+	}
+}
+
 // The README says that config.example.yaml shows every option. This holds
 // the file to it: it loads, and it has every key the structs have.
 func TestExampleShowsEveryOption(t *testing.T) {

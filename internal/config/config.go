@@ -239,12 +239,28 @@ type Match struct {
 	// long before the occurrence at hand: one that has not been going on for
 	// long.
 	EventYoungerThan Duration `json:"eventYoungerThan"`
+	// EventFewerThan matches an event that has occurred fewer than a number
+	// of times lately: one that is not coming thick and fast.
+	EventFewerThan Frequency `json:"eventFewerThan"`
 	// Hours matches records from these parts of the week; ExcludeHours
 	// matches records from any other time. Both go by the time of the record
 	// in the configured time zone.
 	Hours        []Hours `json:"hours"`
 	ExcludeHours []Hours `json:"excludeHours"`
 }
+
+// Frequency is a number of occurrences in a stretch of time.
+type Frequency struct {
+	Count  int      `json:"count"`
+	Within Duration `json:"within"`
+}
+
+// The most that a Frequency can ask for. Occurrences of events are
+// remembered this far back and up to this many.
+const (
+	MaxFrequencyWithin = time.Hour
+	MaxFrequencyCount  = 1000
+)
 
 // Location returns the time zone that the hours of a match are written in.
 func (c *Config) Location() *time.Location {
@@ -258,7 +274,7 @@ func (c *Config) Location() *time.Location {
 func (m Match) IsZero() bool {
 	return len(m.Kinds)+len(m.Namespaces)+len(m.ExcludeNamespaces)+len(m.Workloads)+
 		len(m.Pods)+len(m.Containers)+len(m.Reasons)+len(m.EventTypes)+len(m.Labels) == 0 &&
-		m.PodYoungerThan == 0 && m.EventYoungerThan == 0 &&
+		m.PodYoungerThan == 0 && m.EventYoungerThan == 0 && m.EventFewerThan == (Frequency{}) &&
 		len(m.Hours)+len(m.ExcludeHours)+len(m.Annotations)+len(m.MessageContains) == 0
 }
 
@@ -691,6 +707,15 @@ func (m Match) validate() error {
 	}
 	if m.EventYoungerThan < 0 {
 		errs = append(errs, errors.New("match.eventYoungerThan: must not be negative"))
+	}
+	if f := m.EventFewerThan; f != (Frequency{}) {
+		// The occurrence at hand counts, so there is never fewer than one.
+		if f.Count < 2 || f.Count > MaxFrequencyCount {
+			errs = append(errs, fmt.Errorf("match.eventFewerThan.count: must be from 2 to %d", MaxFrequencyCount))
+		}
+		if f.Within <= 0 || f.Within.D() > MaxFrequencyWithin {
+			errs = append(errs, fmt.Errorf("match.eventFewerThan.within: must be more than 0 and at most %s", MaxFrequencyWithin))
+		}
 	}
 	for _, w := range m.Workloads {
 		if !strings.Contains(w, "/") {

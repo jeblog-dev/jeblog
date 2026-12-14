@@ -176,8 +176,9 @@ when any of its entries does. Entries of `namespaces`, `excludeNamespaces`,
 `workloads`, `pods`, `containers` and `reasons` are globs, where `*` matches
 anything except `/`. `kinds` and `eventTypes` take fixed values. None of
 these is case-sensitive; `labels` and `annotations` are matched exactly.
-`podYoungerThan` and `eventYoungerThan` are durations; `hours` and
-`excludeHours` are described [below](#by-the-time-of-day).
+`podYoungerThan` and `eventYoungerThan` are durations, `eventFewerThan` is a
+count and a duration; `hours` and `excludeHours` are described
+[below](#by-the-time-of-day).
 
 | Condition | Example | Matches |
 | --- | --- | --- |
@@ -194,6 +195,7 @@ these is case-sensitive; `labels` and `annotations` are matched exactly.
 | `annotations` | `{example.com/team: payments}` | Annotations of the pod, exact match. |
 | `podYoungerThan` | `5m` | Records about a pod that got to its node less than this long before. |
 | `eventYoungerThan` | `5m` | Events that first occurred less than this long before: those that have not been going on for long. |
+| `eventFewerThan` | `{count: 8, within: 5m}` | Events that have occurred fewer than this many times in this long: those that are not coming thick and fast. |
 | `hours` | `["Mon-Fri 09:00-17:00"]` | Records from these parts of the week. |
 | `excludeHours` | `["Mon-Fri 09:00-17:00"]` | Records from any other time. |
 
@@ -307,7 +309,7 @@ are not known to jeblog.
 #### Nodes that come and go
 
 Under an autoscaler nodes join and leave all day, and each time the cluster
-produces a burst of warnings that mean nothing. Two conditions drop them
+produces a burst of warnings that mean nothing. A few conditions drop them
 without hiding the same warning when it is a real one.
 
 A node that joins: the network plugin is not ready, volumes are not there
@@ -358,16 +360,21 @@ ignore:
 A node that leaves: its pods are turned away, the pods of the DaemonSets are
 cleaned up, probes fail while pods shut down, and the autoscalers of the
 workloads have no metrics for the pods that replace them. The first kind
-never means anything. The second kind does when it goes on, and
-`eventYoungerThan` takes it only until then:
+never means anything. The others do when they go on, and `eventYoungerThan`
+and `eventFewerThan` take them only until then:
 
 ```yaml
 ignore:
   - kinds: [event]
     reasons: [NodeShutdown, FailedDaemonPod]
   - kinds: [event]
-    reasons: [Unhealthy, FailedGetResourceMetric, FailedComputeMetricsReplicas]
+    reasons: [Unhealthy]
     eventYoungerThan: 5m
+  - kinds: [event]
+    reasons: [FailedGetResourceMetric, FailedComputeMetricsReplicas]
+    eventFewerThan:
+      count: 8
+      within: 5m
   # With Karpenter: what it says about a node it is replacing. A drain that
   # is still failing after a quarter of an hour is worth a look.
   - kinds: [event]
@@ -378,11 +385,32 @@ ignore:
 ```
 
 Kubernetes counts the repeats of an event and remembers when it first
-occurred; `eventYoungerThan` compares that with the occurrence at hand. An
-autoscaler that has had no metrics for five minutes is reported at its next
-attempt; one that recovered in the meantime never is. A container that is
+occurred; `eventYoungerThan` compares that with the occurrence at hand. A
+probe that has been failing for five minutes is reported at its next
+failure; one that recovered in the meantime never is. A container that is
 restarted because its liveness probe fails is reported as a crash whatever
 happens to the `Unhealthy` events.
+
+That is of no use for what comes back all day. An autoscaler that loses its
+metrics for a moment whenever nodes change keeps repeating one and the same
+event, and its first occurrence is soon hours old. `eventFewerThan` goes by
+how often instead: it takes an event that has occurred fewer than `count`
+times in the last `within`, the occurrence at hand included. All the events
+about the same object with the same reason are counted together, whatever
+their messages say. An autoscaler tries every 15 seconds, so with the
+numbers above it is reported at its eighth failure in a row, after not quite
+two minutes; a gap of a few attempts is not.
+
+There is a limit to it, and it is not jeblog's. The components of
+Kubernetes hold their own events back: one gets 25 events of a type about
+one object through, whatever their reasons, and then one every five minutes,
+with the allowance growing back at that rate. So `count` has to be reached within that first run, which is why
+it is 8 and not 50; a problem that goes on is reported when it begins and
+not over and over; and one that returns before the allowance has grown back
+may not get enough events through to be reported at all. `within` can be up
+to an hour, for a low `count` over a long time. jeblog counts what it has
+seen: a replica that has just started works the past out from what the
+events say about themselves, and may report a little late.
 
 What is left after that is not passing. An event that has been counted
 thirty times is a condition, not a blip: an autoscaler that keeps saying it

@@ -34,8 +34,13 @@ config:
       reasons: [Unhealthy, FailedMount, NetworkNotReady]
       podYoungerThan: 5m
     - kinds: [event]
-      reasons: [FailedGetResourceMetric]
+      reasons: [Unhealthy]
       eventYoungerThan: 5m
+    - kinds: [event]
+      reasons: [FailedGetResourceMetric]
+      eventFewerThan:
+        count: 8
+        within: 5m
   routes:
     - name: everything
       sinks: [stdout]

@@ -22,6 +22,8 @@ type Events struct {
 	Submit  Submit
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+
+	seen history
 }
 
 // FieldSelector returns a selector that makes the API server send only the
@@ -65,7 +67,7 @@ func (e *Events) now() time.Time {
 // Observe submits a record for an event found when jeblog starts, unless it
 // is of a type that is not collected or older than MaxAge.
 func (e *Events) Observe(ev *corev1.Event) {
-	e.observe(ev, true)
+	e.observe(nil, ev, true)
 }
 
 // Changed submits a record for an event that is new, when old is nil, or
@@ -80,7 +82,7 @@ func (e *Events) Changed(old, ev *corev1.Event) {
 			return
 		}
 	}
-	e.observe(ev, false)
+	e.observe(old, ev, false)
 }
 
 // occurrence returns how often the event has occurred and when it last did.
@@ -103,7 +105,7 @@ func occurrence(ev *corev1.Event) (int32, time.Time) {
 	return max(count, 1), last
 }
 
-func (e *Events) observe(ev *corev1.Event, startup bool) {
+func (e *Events) observe(old, ev *corev1.Event, startup bool) {
 	wanted := false
 	for _, t := range e.Config.Types {
 		if strings.EqualFold(t, ev.Type) {
@@ -115,24 +117,37 @@ func (e *Events) observe(ev *corev1.Event, startup bool) {
 		return
 	}
 
-	// Each occurrence gets its own record.
 	count, last := occurrence(ev)
-	if startup && e.now().Sub(last) > e.MaxAge {
-		return
-	}
-
 	obj := ev.InvolvedObject
 	namespace := obj.Namespace
 	if namespace == "" {
 		namespace = ev.Namespace
 	}
-	source := ev.Source.Component
-	if source == "" {
-		source = ev.ReportingController
-	}
 	first := ev.FirstTimestamp.Time
 	if first.IsZero() {
 		first = ev.EventTime.Time
+	}
+
+	// What occurred is remembered whether or not it becomes a record: an
+	// event too old to report at startup still says how often it has been
+	// occurring.
+	var times []time.Time
+	if old != nil {
+		before, was := occurrence(old)
+		times = spread(was, last, int(count-before))
+	} else {
+		times = since(first, last, int(count))
+	}
+	recent := e.seen.add(strings.Join([]string{obj.Kind, namespace, obj.Name, ev.Reason}, "/"), times, e.now())
+
+	// Each occurrence gets its own record.
+	if startup && e.now().Sub(last) > e.MaxAge {
+		return
+	}
+
+	source := ev.Source.Component
+	if source == "" {
+		source = ev.ReportingController
 	}
 
 	rec := &model.Record{
@@ -149,6 +164,7 @@ func (e *Events) observe(ev *corev1.Event, startup bool) {
 			Count:     count,
 			Source:    source,
 			FirstSeen: first,
+			Recent:    recent,
 		},
 	}
 

@@ -112,6 +112,12 @@ func Matches(m config.Match, rec *model.Record, loc *time.Location) bool {
 			return false
 		}
 	}
+	if f := m.EventFewerThan; f.Count > 0 {
+		// Counted back from the time of the record, like the ages above.
+		if rec.Event == nil || rec.Event.Occurred(rec.Time, f.Within.D()) >= f.Count {
+			return false
+		}
+	}
 	if len(m.Hours)+len(m.ExcludeHours) > 0 {
 		// The time of the record, like the age of the pod above: what
 		// happened at night is a night-time record, whenever it is delivered.

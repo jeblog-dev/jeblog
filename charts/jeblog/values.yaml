@@ -61,12 +61,18 @@ config:
   # - kinds: [event]
   #   reasons: [InvalidDiskCapacity]
   # And of a node that goes away; the second entry only until the event has
-  # been occurring for five minutes:
+  # been occurring for five minutes, the third while it has occurred fewer
+  # than 8 times in 5 minutes:
   # - kinds: [event]
   #   reasons: [NodeShutdown, FailedDaemonPod]
   # - kinds: [event]
-  #   reasons: [Unhealthy, FailedGetResourceMetric, FailedComputeMetricsReplicas]
+  #   reasons: [Unhealthy]
   #   eventYoungerThan: 5m
+  # - kinds: [event]
+  #   reasons: [FailedGetResourceMetric, FailedComputeMetricsReplicas]
+  #   eventFewerThan:
+  #     count: 8
+  #     within: 5m
 
   sinks:
     - name: stdout

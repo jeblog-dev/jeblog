@@ -114,6 +114,51 @@ func TestMatchesPodYoungerThan(t *testing.T) {
 	}
 }
 
+// An event that comes now and then can be told from one that comes thick and
+// fast.
+func TestMatchesEventFewerThan(t *testing.T) {
+	at := time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)
+	few := config.Match{
+		Reasons:        []string{"FailedGetResourceMetric"},
+		EventFewerThan: config.Frequency{Count: 4, Within: config.Duration(5 * time.Minute)},
+	}
+	rec := func(reason string, ago ...time.Duration) *model.Record {
+		r := event("apps", reason, "Warning")
+		r.Time = at
+		for _, d := range ago {
+			r.Event.Recent = append(r.Event.Recent, at.Add(-d))
+		}
+		return r
+	}
+	crashed := crash("apps", "Deployment/x", "c", "FailedGetResourceMetric")
+	crashed.Time = at
+	const m, s = time.Minute, time.Second
+	cases := []struct {
+		name string
+		rec  *model.Record
+		want bool
+	}{
+		{"once", rec("FailedGetResourceMetric", 0), true},
+		{"nothing remembered", rec("FailedGetResourceMetric"), true},
+		{"three times", rec("FailedGetResourceMetric", 30*s, 15*s, 0), true},
+		{"four times", rec("FailedGetResourceMetric", 45*s, 30*s, 15*s, 0), false},
+		{"more", rec("FailedGetResourceMetric", 4*m, 3*m, 2*m, m, 0), false},
+		{"four times, one of them too long ago", rec("FailedGetResourceMetric", 5*m, 30*s, 15*s, 0), true},
+		{"four times, over hours", rec("FailedGetResourceMetric", 50*m, 30*m, 10*m, 0), true},
+		// What was seen of later occurrences does not count for this one.
+		{"four times, one of them later", rec("FailedGetResourceMetric", 30*s, 15*s, 0, -15*s), true},
+		{"another reason", rec("FailedScheduling", 0), false},
+		{"a crash", crashed, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Matches(few, tc.rec, time.UTC); got != tc.want {
+				t.Errorf("Matches = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // An event that has just begun can be told from one that keeps occurring.
 func TestMatchesEventYoungerThan(t *testing.T) {
 	at := time.Date(2026, 12, 11, 17, 31, 0, 0, time.UTC)

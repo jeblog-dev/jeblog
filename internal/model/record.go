@@ -85,6 +85,23 @@ type Event struct {
 	Count     int32     `json:"count"`
 	Source    string    `json:"source,omitempty"`
 	FirstSeen time.Time `json:"firstSeen,omitzero"`
+	// Recent is when events like this one, about the same object and with
+	// the same reason, occurred lately, oldest first. It is there for
+	// matching and is not delivered.
+	Recent []time.Time `json:"-"`
+}
+
+// Occurred returns how many times the event occurred in the stretch of time
+// that ends at at, the occurrence at at included.
+func (e *Event) Occurred(at time.Time, within time.Duration) int {
+	from, n := at.Add(-within), 0
+	for _, t := range e.Recent {
+		if t.After(from) && !t.After(at) {
+			n++
+		}
+	}
+	// The occurrence at hand has happened, whatever is remembered.
+	return max(n, 1)
 }
 
 // Lifecycle carries the details of a report jeblog makes about itself.
