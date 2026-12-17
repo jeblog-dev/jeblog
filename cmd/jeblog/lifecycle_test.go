@@ -9,8 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"k8s.io/client-go/kubernetes/fake"
-
 	"github.com/jeblog-dev/jeblog/internal/config"
 	"github.com/jeblog-dev/jeblog/internal/metrics"
 	"github.com/jeblog-dev/jeblog/internal/model"
@@ -54,7 +52,7 @@ func reasons(recs []model.Record) map[string][]model.Record {
 // start of the service is announced once, whatever the number of replicas.
 func TestServiceStartIsReportedOnce(t *testing.T) {
 	cfg := lifecycleConfig(t, "true")
-	client := fake.NewSimpleClientset()
+	client := newCluster()
 	ctx, cancel := context.WithCancel(context.Background())
 	out := &syncBuffer{}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))

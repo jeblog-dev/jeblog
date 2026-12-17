@@ -1,0 +1,228 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clienttesting "k8s.io/client-go/testing"
+
+	"github.com/jeblog-dev/jeblog/internal/config"
+	"github.com/jeblog-dev/jeblog/internal/model"
+	"github.com/jeblog-dev/jeblog/internal/watch"
+)
+
+func objectsConfig(t *testing.T) *config.Config {
+	t.Helper()
+	cfg, err := config.Parse([]byte(`
+cluster: test
+listen: 127.0.0.1:0
+ignore:
+  - labels: {team: quiet}
+routes:
+  - name: all
+    sinks: [stdout]
+sinks:
+  - name: stdout
+    type: stdout
+`), func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func labelled(apiVersion, kind, name, team string) *metav1.PartialObjectMetadata {
+	return &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{APIVersion: apiVersion, Kind: kind},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: name, UID: types.UID("uid-" + name),
+			Labels: map[string]string{"team": team}},
+	}
+}
+
+func warning(apiVersion, kind, name string) *corev1.Event {
+	return &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: "about-" + name, UID: types.UID("ev-" + name)},
+		InvolvedObject: corev1.ObjectReference{APIVersion: apiVersion, Kind: kind, Namespace: "shop", Name: name,
+			UID: types.UID("uid-" + name)},
+		Type: "Warning", Reason: "Failed", Message: "it failed",
+		Count: 1, LastTimestamp: metav1.Now(),
+	}
+}
+
+// replica runs one replica until the test ends or stop is called, and
+// returns what it logged.
+func replica(t *testing.T, cfg *config.Config, client *cluster, out *syncBuffer) (logged *syncBuffer, stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	logged = &syncBuffer{}
+	log := slog.New(slog.NewTextHandler(logged, nil))
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if err := serve(ctx, log, cfg, client, "jeblog", "jeblog", "replica-a", out); err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+	stop = sync.OnceFunc(func() { cancel(); wg.Wait() })
+	t.Cleanup(stop)
+	return logged, stop
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func awaitRecords(t *testing.T, out *syncBuffer, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(out.records(t)) < want && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond) // anything that should not come would show up now
+}
+
+// An event about a workload or an autoscaler is matched by the labels of
+// that object, and delivered with them.
+func TestEventsGoByTheLabelsOfWhatTheyAreAbout(t *testing.T) {
+	client := newCluster(
+		labelled("apps/v1", "Deployment", "checkout", "payments"),
+		labelled("autoscaling/v2", "HorizontalPodAutoscaler", "search", "quiet"),
+	)
+	out := &syncBuffer{}
+	_, stop := replica(t, objectsConfig(t), client, out)
+
+	for _, ev := range []*corev1.Event{
+		warning("apps/v1", "Deployment", "checkout"),
+		warning("autoscaling/v2", "HorizontalPodAutoscaler", "search"),
+		// Cleaned up before its event was read.
+		warning("batch/v1", "Job", "backup-28381"),
+	} {
+		if _, err := client.CoreV1().Events("shop").Create(context.Background(), ev, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	awaitRecords(t, out, 2)
+	stop()
+
+	by := map[string]model.Record{}
+	for _, r := range out.records(t) {
+		by[r.Workload] = r
+	}
+	if len(by) != 2 {
+		t.Fatalf("delivered records about %d objects, want 2: %+v", len(by), by)
+	}
+	if r, ok := by["Deployment/checkout"]; !ok || r.Labels["team"] != "payments" {
+		t.Errorf("the event about the deployment: %+v, want it with the labels of the deployment", r)
+	}
+	if r, ok := by["Job/backup-28381"]; !ok || r.Labels != nil {
+		t.Errorf("the event about the job that is gone: %+v, want it without labels", r)
+	}
+}
+
+// Without the permission to read those objects jeblog starts as fast as
+// ever, says so once, and reports events without labels.
+func TestStartDoesNotWaitForWhatItMayNotRead(t *testing.T) {
+	client := newCluster(labelled("apps/v1", "Deployment", "checkout", "quiet"))
+	client.objects.PrependReactor("list", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(action.GetResource().GroupResource(), "", errors.New("not allowed"))
+	})
+	out := &syncBuffer{}
+	started := time.Now()
+	logged, stop := replica(t, objectsConfig(t), client, out)
+
+	if _, err := client.CoreV1().Events("shop").Create(context.Background(),
+		warning("apps/v1", "Deployment", "checkout"), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	awaitRecords(t, out, 1)
+	if took := time.Since(started); took > objectsTimeout/2 {
+		t.Errorf("the first record took %s", took)
+	}
+	// Long enough for the lists to have been tried again.
+	time.Sleep(1500 * time.Millisecond)
+	stop()
+
+	recs := out.records(t)
+	if len(recs) != 1 || recs[0].Workload != "Deployment/checkout" || recs[0].Labels != nil {
+		t.Fatalf("delivered %+v, want the event about the deployment without labels", recs)
+	}
+	log := logged.String()
+	for _, kind := range watch.ObjectKinds {
+		if n := strings.Count(log, "resource="+kind.Resource.GroupResource().String()+" "); n != 1 {
+			t.Errorf("%d warnings about %s, want 1", n, kind.Resource.Resource)
+		}
+	}
+	if !strings.Contains(log, "level=WARN") || !strings.Contains(log, "carry no labels") {
+		t.Errorf("the log does not say what is missing:\n%s", log)
+	}
+}
+
+// An API server that does not answer holds the start up only so long.
+func TestStartWaitsForObjectsOnlySoLong(t *testing.T) {
+	client := newCluster()
+	logged := &bytes.Buffer{}
+	log := slog.New(slog.NewTextHandler(logged, nil))
+	var caches []*objectCache
+	for _, kind := range watch.ObjectKinds[:2] {
+		c, err := newObjectCache(log, client.Metadata(), kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caches = append(caches, c)
+	}
+	// Never run, so never filled.
+	started := time.Now()
+	awaitObjects(context.Background(), log, caches, 100*time.Millisecond)
+	if took := time.Since(started); took < 100*time.Millisecond || took > 5*time.Second {
+		t.Errorf("waited %s, want about 100ms", took)
+	}
+	if !strings.Contains(logged.String(), "Deployment") || !strings.Contains(logged.String(), "ReplicaSet") {
+		t.Errorf("the log does not name what was not waited for:\n%s", logged.String())
+	}
+
+	// A cancelled start does not wait at all.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	started = time.Now()
+	awaitObjects(ctx, log, caches, time.Minute)
+	if took := time.Since(started); took > 5*time.Second {
+		t.Errorf("waited %s after being cancelled", took)
+	}
+}
+
+// Only what a record can use is kept of an object.
+func TestSlim(t *testing.T) {
+	obj := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{
+		Name:   "checkout",
+		Labels: map[string]string{"team": "payments"},
+		Annotations: map[string]string{
+			"example.com/team": "payments",
+			lastApplied:        `{"apiVersion":"apps/v1","kind":"Deployment"}`,
+		},
+		ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubectl"}},
+	}}
+	got, err := slim(obj)
+	if err != nil || got != any(obj) {
+		t.Fatalf("slim = %v, %v", got, err)
+	}
+	if obj.ManagedFields != nil || len(obj.Annotations) != 1 || obj.Annotations["example.com/team"] != "payments" ||
+		obj.Labels["team"] != "payments" {
+		t.Errorf("unexpected object: %+v", obj.ObjectMeta)
+	}
+	bare := &metav1.PartialObjectMetadata{}
+	if _, err := slim(bare); err != nil || bare.Annotations != nil {
+		t.Errorf("an object without annotations: %+v, %v", bare, err)
+	}
+}

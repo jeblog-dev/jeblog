@@ -13,13 +13,33 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/metadata"
+	metadatafake "k8s.io/client-go/metadata/fake"
 
 	"github.com/jeblog-dev/jeblog/internal/claim"
 	"github.com/jeblog-dev/jeblog/internal/config"
 	"github.com/jeblog-dev/jeblog/internal/model"
 )
+
+// cluster is a fake API server: the objects themselves, and beside them the
+// metadata of those that are only read for it.
+type cluster struct {
+	*fake.Clientset
+	objects *metadatafake.FakeMetadataClient
+}
+
+func newCluster(objects ...runtime.Object) *cluster {
+	scheme := runtime.NewScheme()
+	if err := metav1.AddMetaToScheme(scheme); err != nil {
+		panic(err)
+	}
+	return &cluster{fake.NewSimpleClientset(), metadatafake.NewSimpleMetadataClient(scheme, objects...)}
+}
+
+func (c *cluster) Metadata() metadata.Interface { return c.objects }
 
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -73,7 +93,7 @@ sinks:
 	// API server gives each replica its own copy. The simple tracker adds no
 	// managed fields, so the replicas have nothing to strip from the shared
 	// objects and do not write to them.
-	client := fake.NewSimpleClientset()
+	client := newCluster()
 	ctx, cancel := context.WithCancel(context.Background())
 	out := &syncBuffer{}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))

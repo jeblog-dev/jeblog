@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -31,6 +33,7 @@ import (
 	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
@@ -195,12 +198,24 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 	}
 
 	var eventInformer cache.SharedIndexInformer
+	var objects []*objectCache
 	if cfg.Events.Enabled {
+		// What events are about besides pods, for its labels.
+		found := watch.Objects{}
+		for _, kind := range watch.ObjectKinds {
+			c, err := newObjectCache(log, client.Metadata(), kind)
+			if err != nil {
+				return err
+			}
+			objects = append(objects, c)
+			found[kind.Kind] = c.informer.GetStore()
+		}
 		events := &watch.Events{
 			Cluster: cfg.Cluster,
 			Config:  cfg.Events,
 			MaxAge:  cfg.MaxAge.D(),
 			Pods:    podLister,
+			Objects: found,
 			Submit:  submit,
 		}
 		selector := events.FieldSelector()
@@ -236,11 +251,16 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 	go func() { defer close(pipeDone); pipe.Run(ctx) }()
 
 	// Start pods first and wait for them, so that the first events already
-	// find their pods in the cache.
+	// find their pods in the cache. The same goes for the other objects,
+	// except that jeblog does not depend on them.
 	go podInformer.RunWithContext(ctx)
+	for _, c := range objects {
+		go c.informer.RunWithContext(ctx)
+	}
 	if !cache.WaitForCacheSync(ctx.Done(), podInformer.HasSynced) {
 		return shutdown(ctx, log, server, pipeDone, errors.New("the pod cache did not sync"))
 	}
+	awaitObjects(ctx, log, objects, objectsTimeout)
 	if eventInformer != nil {
 		go eventInformer.RunWithContext(ctx)
 	}
@@ -284,17 +304,22 @@ func shutdown(ctx context.Context, log *slog.Logger, server *http.Server, pipeDo
 type clients interface {
 	CoreV1() corev1client.CoreV1Interface
 	CoordinationV1() coordinationv1client.CoordinationV1Interface
+	// Metadata reads the metadata of objects of any kind, and nothing else
+	// of them.
+	Metadata() metadata.Interface
 }
 
 type api struct {
 	core         *corev1client.CoreV1Client
 	coordination *coordinationv1client.CoordinationV1Client
+	metadata     metadata.Interface
 }
 
 func (a *api) CoreV1() corev1client.CoreV1Interface { return a.core }
 func (a *api) CoordinationV1() coordinationv1client.CoordinationV1Interface {
 	return a.coordination
 }
+func (a *api) Metadata() metadata.Interface { return a.metadata }
 
 // newAPI builds the clients on one connection pool. They also share the rate
 // limiter, which the configuration carries.
@@ -311,7 +336,11 @@ func newAPI(cfg *rest.Config) (*api, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &api{core: core, coordination: coordination}, nil
+	meta, err := metadata.NewForConfigAndClient(cfg, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	return &api{core: core, coordination: coordination, metadata: meta}, nil
 }
 
 type (
@@ -331,6 +360,99 @@ func newInformer(client any, example runtime.Object, transform cache.TransformFu
 		return nil, err
 	}
 	return informer, nil
+}
+
+// objectsTimeout is how long the start waits for the objects that events
+// are about. Listing them takes a moment; an API server that does not answer
+// must not keep jeblog from the crashes.
+const objectsTimeout = 30 * time.Second
+
+// lastApplied is where kubectl apply keeps a copy of the whole manifest.
+const lastApplied = "kubectl.kubernetes.io/last-applied-configuration"
+
+// objectCache is the metadata of the objects of one kind.
+type objectCache struct {
+	kind     watch.ObjectKind
+	informer cache.SharedIndexInformer
+	// refused is closed when the API server has said that jeblog may not
+	// read the kind, or that there is no such kind in this cluster.
+	refused chan struct{}
+}
+
+// newObjectCache returns a cache of the metadata of the objects of a kind.
+// Only their metadata is asked for, so a status that changes all day costs
+// little, and of that only what records can use is kept.
+func newObjectCache(log *slog.Logger, client metadata.Interface, kind watch.ObjectKind) (*objectCache, error) {
+	all := client.Resource(kind.Resource)
+	informer, err := newInformer(client, &metav1.PartialObjectMetadata{}, slim,
+		func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) { return all.List(ctx, o) },
+		func(ctx context.Context, o metav1.ListOptions) (apiwatch.Interface, error) { return all.Watch(ctx, o) })
+	if err != nil {
+		return nil, err
+	}
+	c := &objectCache{kind: kind, informer: informer, refused: make(chan struct{})}
+	var refused, warned sync.Once
+	err = informer.SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
+		switch {
+		case ctx.Err() != nil:
+		case apierrors.IsForbidden(err) || apierrors.IsNotFound(err):
+			refused.Do(func() { close(c.refused) })
+			// It is tried again and again; said once.
+			warned.Do(func() {
+				log.Warn("cannot read the objects of a kind; events about them carry no labels",
+					"kind", kind.Kind, "resource", kind.Resource.GroupResource().String(), "error", err)
+			})
+		default:
+			// A watch that ended, or a failure that passes: the cache
+			// connects again by itself.
+			cache.DefaultWatchErrorHandler(ctx, r, err)
+		}
+	})
+	return c, err
+}
+
+// slim drops from an object what is large and of no use to a record.
+func slim(obj any) (any, error) {
+	if o, ok := obj.(metav1.Object); ok {
+		if o.GetManagedFields() != nil {
+			o.SetManagedFields(nil)
+		}
+		if a := o.GetAnnotations(); a[lastApplied] != "" {
+			delete(a, lastApplied)
+		}
+	}
+	return obj, nil
+}
+
+// awaitObjects waits until the caches are filled, for as long as that can
+// be expected to happen soon. A cache that is not filled then fills later,
+// when it can; until then the events about its objects carry no labels.
+func awaitObjects(ctx context.Context, log *slog.Logger, caches []*objectCache, timeout time.Duration) {
+	late := time.NewTimer(timeout)
+	defer late.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for _, c := range caches {
+		for waiting := true; waiting && !c.informer.HasSynced(); {
+			select {
+			case <-ctx.Done():
+				return
+			case <-c.refused:
+				waiting = false
+			case <-late.C:
+				var missing []string
+				for _, c := range caches {
+					if !c.informer.HasSynced() {
+						missing = append(missing, c.kind.Kind)
+					}
+				}
+				log.Warn("not waiting any longer for the objects that events are about; events about them carry no labels for now",
+					"kinds", missing)
+				return
+			case <-tick.C:
+			}
+		}
+	}
 }
 
 // announce finds out whether jeblog was already running, reports how this

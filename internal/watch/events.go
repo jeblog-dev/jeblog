@@ -19,6 +19,9 @@ type Events struct {
 	Config  config.Events
 	MaxAge  time.Duration
 	Pods    corelisters.PodLister
+	// Objects finds what an event is about when that is not a pod; nil
+	// leaves such events without labels.
+	Objects Objects
 	Submit  Submit
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
@@ -189,6 +192,12 @@ func (e *Events) observe(old, ev *corev1.Event, startup bool) {
 		rec.Node = obj.Name
 	default:
 		rec.Workload = obj.Kind + "/" + obj.Name
+		// An object that is gone by now, as a Job that was cleaned up, is
+		// reported all the same, without them.
+		if about := e.Objects.find(obj); about != nil {
+			rec.Labels = about.GetLabels()
+			rec.Annotations = about.GetAnnotations()
+		}
 	}
 	if rec.Node == "" {
 		rec.Node = ev.Source.Host

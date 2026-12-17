@@ -41,19 +41,20 @@ const (
 type Record struct {
 	// ID identifies the occurrence cluster-wide. All replicas derive the same
 	// ID for the same occurrence, which is what makes deduplication possible.
-	ID        string            `json:"id"`
-	Kind      Kind              `json:"kind"`
-	Time      time.Time         `json:"time"`
-	Cluster   string            `json:"cluster,omitempty"`
-	Namespace string            `json:"namespace"`
-	Pod       string            `json:"pod,omitempty"`
-	Container string            `json:"container,omitempty"`
-	Node      string            `json:"node,omitempty"`
-	Workload  string            `json:"workload,omitempty"` // "Kind/name", e.g. "Deployment/checkout"
-	Labels    map[string]string `json:"labels,omitempty"`   // labels of the pod, when one is involved
-	// Annotations of the pod, when one is involved. Routes match on them;
-	// they are not delivered, because annotations carry whatever tools put
-	// there.
+	ID        string    `json:"id"`
+	Kind      Kind      `json:"kind"`
+	Time      time.Time `json:"time"`
+	Cluster   string    `json:"cluster,omitempty"`
+	Namespace string    `json:"namespace"`
+	Pod       string    `json:"pod,omitempty"`
+	Container string    `json:"container,omitempty"`
+	Node      string    `json:"node,omitempty"`
+	Workload  string    `json:"workload,omitempty"` // "Kind/name", e.g. "Deployment/checkout"
+	// Labels of the pod, when one is involved; of what an event is about
+	// otherwise, when that is a workload or an autoscaler.
+	Labels map[string]string `json:"labels,omitempty"`
+	// Annotations of the same object. Routes match on them; they are not
+	// delivered, because annotations carry whatever tools put there.
 	Annotations map[string]string `json:"-"`
 	// PodSince is when the pod was assigned to its node or, before that, when
 	// it was created. It is absent when no pod is involved or it is not known.

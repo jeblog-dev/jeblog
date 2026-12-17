@@ -182,7 +182,8 @@ sinks:
 #   containers:        app
 #   reasons:           OOMKilled, Error, BackOff, Unhealthy, ...
 #   eventTypes:        Warning, Normal
-#   labels:            pod labels, exact match
+#   labels:            labels of the pod or, for an event about a workload or
+#                      an autoscaler, of that object; exact match
 routes:
   # Keep a record of everything.
   - name: everything
@@ -221,7 +222,8 @@ routes:
         tier: critical
     sinks: [opsgenie, mail]
 
-  # By an annotation of the pods, set in the pod template of the workload.
+  # By an annotation of the pods, set in the pod template of the workload,
+  # and of the workload itself, for the events that are about it.
   - name: payments-team
     match:
       annotations:

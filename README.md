@@ -191,8 +191,8 @@ count and a duration; `hours` and `excludeHours` are described
 | `reasons` | `[OOMKilled]` | The termination reason of a crash, or the reason of an event. |
 | `messageContains` | `["pull QPS exceeded"]` | Records whose message has one of these in it, in any case. |
 | `eventTypes` | `[Warning]` | The type of an event. |
-| `labels` | `{tier: critical}` | Labels of the pod, exact match. |
-| `annotations` | `{example.com/team: payments}` | Annotations of the pod, exact match. |
+| `labels` | `{tier: critical}` | Labels of the pod or, for an event about a workload or an autoscaler, of that object. Exact match. |
+| `annotations` | `{example.com/team: payments}` | Annotations of the same object, exact match. |
 | `podYoungerThan` | `5m` | Records about a pod that got to its node less than this long before. |
 | `eventYoungerThan` | `5m` | Events that first occurred less than this long before: those that have not been going on for long. |
 | `eventFewerThan` | `{count: 8, within: 5m}` | Events that have occurred fewer than this many times in this long: those that are not coming thick and fast. |
@@ -252,10 +252,19 @@ routes:
 without it the record goes to `#ops-alerts` as well. The app behind the token
 has to be a member of every channel it posts to.
 
-Labels and annotations are those of the pod, so set them in the pod template
-of the workload (`spec.template.metadata`), not on the Deployment itself.
-Records that are not about a pod, such as an event about a Deployment or a
-node, have neither: match those by namespace or by name.
+Labels and annotations are those of the pod when a record is about one, so
+set them in the pod template of the workload (`spec.template.metadata`). An
+event about a workload itself, or about what scales it, goes by the labels
+and annotations of that object: a Deployment, ReplicaSet, StatefulSet,
+DaemonSet, Job, CronJob or HorizontalPodAutoscaler. Set them there
+(`metadata`) as well, or the events of one application end up in two
+places. A ReplicaSet takes its labels from the pod template of its
+Deployment, and a Job from the job template of its CronJob.
+
+An object that is gone when its event is read, such as a Job that was
+cleaned up, is reported without labels. So is everything else: an event
+about a node or about an object of another kind has neither labels nor
+annotations. Match those by namespace or by name.
 
 #### By the time of day
 
@@ -528,19 +537,25 @@ that dies without warning is reported by the other one like any crashed pod.
 
 ## Permissions
 
-Read access to pods, pod logs and events in the whole cluster, and write
-access to Leases in its own namespace. Nothing else.
+Read access to pods, pod logs, events and the workloads that events are
+about in the whole cluster, and write access to Leases in its own namespace.
+Nothing else.
 
 | Access | What for |
 | --- | --- |
-| `pods`: get, list, watch (cluster) | Seeing containers terminate; naming the workload, node and labels in a record. |
+| `pods`: get, list, watch (cluster) | Seeing containers terminate; naming the workload, node and labels in a record about a pod. |
 | `pods/log`: get (cluster) | The last log lines of a crashed container. |
 | `events`: get, list, watch (cluster) | The events. Not needed with `events.enabled: false`. |
+| `deployments`, `replicasets`, `statefulsets`, `daemonsets` (apps), `jobs`, `cronjobs` (batch), `horizontalpodautoscalers` (autoscaling): get, list, watch (cluster) | The labels and annotations of what an event is about when that is not a pod. Only the metadata is asked for and kept. Not needed with `events.enabled: false`. |
 | `leases`: get, list, create, update, delete (own namespace) | How the replicas agree on which of them delivers a record, and the heartbeat. |
 
 Without access to Leases jeblog still delivers, and says so in its log, but
 the replicas cannot coordinate: with more than one, every record arrives
 once per replica.
+
+Without access to the workloads jeblog runs as well. It says in its log
+which kinds it may not read, and events about those carry no labels, so a
+route that matches by label does not take them.
 
 ## Running it without the chart
 
@@ -568,6 +583,15 @@ rules:
   - apiGroups: [""]
     resources: [pods/log]
     verbs: [get]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets, statefulsets, daemonsets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list, watch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
