@@ -24,6 +24,12 @@ import (
 // full copy and can take the record over if the claiming replica dies.
 type Enricher func(ctx context.Context, rec *model.Record)
 
+// Completer fills in what the maker of a record did not have at hand, such
+// as the pod of an event that got here before the pod did. It runs before
+// the record is matched against anything, and so for every record that has
+// one, also those that nobody wants: it is for what is cheap to get.
+type Completer func(ctx context.Context, rec *model.Record)
+
 // Options configures a Pipeline.
 type Options struct {
 	Router    *route.Router
@@ -74,9 +80,11 @@ type Pipeline struct {
 }
 
 type item struct {
-	rec    *model.Record
-	enrich Enricher
-	routes []route.Decision
+	rec *model.Record
+	// complete is run once, before anything else is done with the record.
+	complete Completer
+	enrich   Enricher
+	routes   []route.Decision
 	// routed is set once the record was routed and enriched.
 	routed bool
 	// since is when this replica started working on the record.
@@ -156,10 +164,20 @@ func (p *Pipeline) lane(it *item) chan *item {
 // before is dropped. Submit blocks when the queue is full, which slows the
 // watchers down instead of losing records.
 func (p *Pipeline) Submit(ctx context.Context, rec *model.Record, enrich Enricher) {
-	if !p.seen.Add(rec.ID) {
+	p.submit(ctx, &item{rec: rec, enrich: enrich})
+}
+
+// SubmitIncomplete is Submit for a record that still lacks something that
+// routing goes by. complete is given the record before it is matched
+// against the ignore entries and the routes.
+func (p *Pipeline) SubmitIncomplete(ctx context.Context, rec *model.Record, complete Completer) {
+	p.submit(ctx, &item{rec: rec, complete: complete})
+}
+
+func (p *Pipeline) submit(ctx context.Context, it *item) {
+	if !p.seen.Add(it.rec.ID) {
 		return
 	}
-	it := &item{rec: rec, enrich: enrich}
 	select {
 	case p.lane(it) <- it:
 	case <-ctx.Done():
@@ -249,6 +267,10 @@ func (p *Pipeline) process(ctx context.Context, it *item) {
 		return
 	}
 	if !it.routed {
+		if it.complete != nil {
+			it.complete(ctx, rec)
+			it.complete = nil
+		}
 		if p.opts.Router.Ignored(rec) {
 			p.opts.Metrics.Skipped.WithLabelValues(string(rec.Kind), "ignored").Inc()
 			return

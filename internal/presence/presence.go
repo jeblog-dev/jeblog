@@ -91,6 +91,22 @@ func (h *Heartbeat) Running(release Release) *Heartbeat {
 	return h
 }
 
+// LastAlive returns when a replica of the installation was last known to be
+// running: when the heartbeat was last renewed. It is the zero time when
+// there is no heartbeat, because jeblog has not run here or its trace is
+// gone. It is for a replica that has not joined yet; afterwards the answer
+// is this replica.
+func (h *Heartbeat) LastAlive(ctx context.Context) (time.Time, error) {
+	lease, err := h.client.Get(ctx, h.name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return renewTime(lease), nil
+}
+
 // Join finds out whether the service was running when this replica started.
 // It does not renew the heartbeat, so that a replica which is itself still
 // finding out is never mistaken for a running one; call Run once it returns.

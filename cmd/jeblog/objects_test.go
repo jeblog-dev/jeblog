@@ -82,12 +82,17 @@ func warning(apiVersion, kind, name string) *corev1.Event {
 // returns what it logged.
 func replica(t *testing.T, cfg *config.Config, client *cluster, out *syncBuffer) (logged *syncBuffer, stop func()) {
 	t.Helper()
+	return replicaNamed(t, cfg, client, out, "replica-a")
+}
+
+func replicaNamed(t *testing.T, cfg *config.Config, client *cluster, out *syncBuffer, identity string) (logged *syncBuffer, stop func()) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	logged = &syncBuffer{}
 	log := slog.New(slog.NewTextHandler(logged, nil))
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		if err := serve(ctx, log, cfg, client, "jeblog", "jeblog", "replica-a", out); err != nil {
+		if err := serve(ctx, log, cfg, client, "jeblog", "jeblog", identity, out); err != nil {
 			t.Errorf("serve: %v", err)
 		}
 	})
@@ -282,5 +287,80 @@ func TestSlim(t *testing.T) {
 	}
 	if hpa.Labels["team"] != "payments" || len(hpa.Annotations) != 0 || hpa.Name != "keda-hpa-checkout" {
 		t.Errorf("unexpected metadata: %+v", hpa.ObjectMeta)
+	}
+}
+
+// The scheduler says that a pod fits nowhere in the second in which the
+// pod is made, and the event is read before the pod is in the cache. The
+// pod is asked for, and the event is seen for what it is: one of a pod's
+// first minutes, which the configuration drops.
+func TestEventOfAPodThatIsNotInTheCacheYet(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+cluster: test
+listen: 127.0.0.1:0
+ignore:
+  - kinds: [event]
+    reasons: [FailedScheduling]
+    podYoungerThan: 5m
+routes:
+  - name: all
+    sinks: [stdout]
+sinks:
+  - name: stdout
+    type: stdout
+`), func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A pod that the cluster has and the watch has not brought yet: it is
+	// there for whoever asks for it by name, and in no list.
+	created := time.Now().Add(-time.Second)
+	fresh := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "shop", Name: "runner-abc", UID: "uid-runner-abc",
+		CreationTimestamp: metav1.NewTime(created), Labels: map[string]string{"team": "ci"},
+	}}
+	client := newCluster()
+	var asked sync.Map
+	client.PrependReactor("get", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		name := action.(clienttesting.GetAction).GetName()
+		asked.Store(name, true)
+		if name == fresh.Name {
+			return true, fresh, nil
+		}
+		return false, nil, nil
+	})
+	out := &syncBuffer{}
+	_, stop := replica(t, cfg, client, out)
+
+	unschedulable := func(pod string, at time.Time) *corev1.Event {
+		return &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: pod + ".18a", UID: types.UID("ev-" + pod)},
+			InvolvedObject: corev1.ObjectReference{APIVersion: "v1", Kind: "Pod", Namespace: "shop", Name: pod,
+				UID: types.UID("uid-" + pod)},
+			Type: "Warning", Reason: "FailedScheduling", Message: "0/14 nodes are available: 14 Insufficient cpu.",
+			EventTime: metav1.NewMicroTime(at), ReportingController: "default-scheduler",
+		}
+	}
+	for _, ev := range []*corev1.Event{
+		unschedulable("runner-abc", created.Add(200*time.Millisecond)),
+		// Deleted before its event was read: reported, as nothing says how old it was.
+		unschedulable("gone", created),
+	} {
+		if _, err := client.CoreV1().Events("shop").Create(context.Background(), ev, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	awaitRecords(t, out, 1)
+	stop()
+
+	recs := out.records(t)
+	if len(recs) != 1 || recs[0].Pod != "gone" || !recs[0].PodSince.IsZero() || recs[0].Labels != nil {
+		t.Fatalf("delivered %+v, want only the event about the pod that is gone", recs)
+	}
+	for _, name := range []string{"runner-abc", "gone"} {
+		if _, ok := asked.Load(name); !ok {
+			t.Errorf("the cluster was not asked for the pod %s", name)
+		}
 	}
 }

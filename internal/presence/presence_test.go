@@ -495,3 +495,36 @@ func TestConcurrentJoinsAgreeOnWhoBeginsTheUpdate(t *testing.T) {
 		}
 	}
 }
+
+// A replica that is about to start can ask when jeblog was last running,
+// without leaving a trace of itself.
+func TestLastAlive(t *testing.T) {
+	client, clk, replica := setup(t)
+	ctx := context.Background()
+
+	alive, err := replica("b").LastAlive(ctx)
+	if err != nil || !alive.IsZero() {
+		t.Fatalf("without a heartbeat: %v, %v, want no time", alive, err)
+	}
+	if leases, _ := client.CoordinationV1().Leases("jeblog").List(ctx, metav1.ListOptions{}); len(leases.Items) != 0 {
+		t.Fatalf("asking left %d leases behind", len(leases.Items))
+	}
+
+	beat(t, replica("a"))
+	renewed := clk.Now()
+	clk.Advance(4 * time.Minute)
+	if alive, err = replica("b").LastAlive(ctx); err != nil || !alive.Equal(renewed) {
+		t.Errorf("LastAlive = %v, %v, want the last renewal at %v", alive, err, renewed)
+	}
+	// Asking is not a sign of life.
+	if alive, err = replica("b").LastAlive(ctx); err != nil || !alive.Equal(renewed) {
+		t.Errorf("LastAlive = %v, %v after asking, want %v still", alive, err, renewed)
+	}
+
+	client.PrependReactor("get", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("the API server is away")
+	})
+	if alive, err = replica("b").LastAlive(ctx); err == nil || !alive.IsZero() {
+		t.Errorf("LastAlive = %v, %v, want the error", alive, err)
+	}
+}

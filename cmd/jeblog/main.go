@@ -200,7 +200,11 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 		}
 	}
 
+	heartbeat := presence.New(client.CoordinationV1().Leases(namespace), instance, identity, cfg.HA.ClaimTTL.D()).
+		Running(presence.Release{Version: version, Config: cfg.Digest()})
+
 	var eventInformer cache.SharedIndexInformer
+	var events *watch.Events
 	var objects []*objectCache
 	if cfg.Events.Enabled {
 		// What events are about besides pods, for its labels.
@@ -213,13 +217,19 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 			objects = append(objects, c)
 			found[kind.Kind] = c.informer.GetStore()
 		}
-		events := &watch.Events{
+		events = &watch.Events{
 			Cluster: cfg.Cluster,
 			Config:  cfg.Events,
 			MaxAge:  cfg.MaxAge.D(),
 			Pods:    podLister,
 			Objects: found,
 			Submit:  submit,
+			Fetch: func(ctx context.Context, namespace, name string) (*corev1.Pod, error) {
+				return client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+			},
+			SubmitIncomplete: func(rec *model.Record, complete func(context.Context, *model.Record)) {
+				pipe.SubmitIncomplete(ctx, rec, complete)
+			},
 		}
 		selector := events.FieldSelector()
 		all := client.CoreV1().Events(metav1.NamespaceAll)
@@ -265,6 +275,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 	}
 	awaitObjects(ctx, log, objects, objectsTimeout)
 	if eventInformer != nil {
+		events.Since = handedOver(ctx, log, heartbeat)
 		go eventInformer.RunWithContext(ctx)
 	}
 	if !cache.WaitForCacheSync(ctx.Done(), synced...) {
@@ -274,9 +285,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 	log.Info("watching")
 
 	go sweep(ctx, log, leases)
-	go announce(ctx, log, report,
-		presence.New(client.CoordinationV1().Leases(namespace), instance, identity, cfg.HA.ClaimTTL.D()).
-			Running(presence.Release{Version: version, Config: cfg.Digest()}))
+	go announce(ctx, log, report, heartbeat)
 
 	select {
 	case <-ctx.Done():
@@ -371,6 +380,39 @@ func newInformer(client any, example runtime.Object, transform cache.TransformFu
 		return nil, err
 	}
 	return informer, nil
+}
+
+// handover is how far before the last sign of life of jeblog a starting
+// replica still looks for events. A replica that was running had every
+// event that was written by then, but an event is written a moment after
+// the time it bears, by the clock of another machine.
+const handover = 15 * time.Second
+
+// handedOver returns from when on the events of the past are this replica's
+// to report: the others have been dealt with by a replica that was running
+// when they occurred, or are reported by the replicas that still are. It is
+// the zero time, for all that maxAge allows, when jeblog has not run or
+// that cannot be told.
+//
+// Catching up on what a running replica saw is not only needless. A record
+// that was dropped leaves no trace, so it would be judged again, and by
+// what is true now: an event dropped as that of a young pod would be
+// reported after all once the pod is gone.
+func handedOver(ctx context.Context, log *slog.Logger, heartbeat *presence.Heartbeat) time.Time {
+	alive, err := heartbeat.LastAlive(ctx)
+	switch {
+	case err != nil:
+		if ctx.Err() == nil {
+			log.Warn("could not tell when jeblog was last running; looking back the whole of maxAge", "error", err)
+		}
+		return time.Time{}
+	case alive.IsZero():
+		return time.Time{}
+	}
+	if now := time.Now(); alive.After(now) {
+		alive = now
+	}
+	return alive.Add(-handover)
 }
 
 // objectsTimeout is how long the start waits for the objects that events

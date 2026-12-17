@@ -346,7 +346,9 @@ The age of a pod is counted from when it was assigned to its node, so a pod
 that waited for a new node is new when it gets there; before that, from when
 it was created. It is taken at the time of the event. A pod that is still
 failing after five minutes is reported then, because its events keep coming.
-An event about a pod that jeblog cannot find is not dropped.
+The first events about a pod can reach jeblog before the pod does; it then
+asks the cluster for the pod before it decides. An event about a pod that
+is gone by then is not dropped, because nothing says how old the pod was.
 
 The same goes for a pod that waits for a node. With a cluster autoscaler a
 pod that does not fit anywhere is not a problem yet: a node is on its way.
@@ -486,10 +488,14 @@ claim as done. The other replica keeps its own copy of the record, logs
 included, and checks back: if the claim was neither completed nor renewed
 (30 seconds by default), the winner is dead, and the record is taken over.
 
-A replica that starts catches up on the crashes and events of the last
-`maxAge` (10 minutes by default); the claims tell it what was already
-delivered. From then on it reports what changes, however long a record has
-to wait for its turn. Crashes go before events, because their logs do not
+A replica that starts catches up on the crashes of the last `maxAge` (10
+minutes by default); the claims tell it what was already delivered. Of the
+events it catches up on those from the time when no replica was running,
+again no further back than `maxAge`. What occurred while a replica was
+running, that replica has dealt with, and an event it dropped must not be
+judged a second time: the pod it was about may be gone by now, and with it
+the reason to drop it. From then on a replica reports what changes, however
+long a record has to wait for its turn. Crashes go before events, because their logs do not
 keep.
 
 When a sink refuses a record, for example because Slack is down, the replica
@@ -550,7 +556,7 @@ Nothing else.
 
 | Access | What for |
 | --- | --- |
-| `pods`: get, list, watch (cluster) | Seeing containers terminate; naming the workload, node and labels in a record about a pod. |
+| `pods`: get, list, watch (cluster) | Seeing containers terminate; naming the workload, node and labels in a record about a pod. `get` is for a pod so new that its first event came before it. |
 | `pods/log`: get (cluster) | The last log lines of a crashed container. |
 | `events`: get, list, watch (cluster) | The events. Not needed with `events.enabled: false`. |
 | `deployments`, `replicasets`, `statefulsets`, `daemonsets` (apps), `jobs`, `cronjobs` (batch), `horizontalpodautoscalers` (autoscaling): get, list, watch (cluster) | The labels and annotations of what an event is about when that is not a pod. Only the metadata is asked for; an autoscaler is read whole, for what it scales, and nothing else of it is kept. Not needed with `events.enabled: false`. |
@@ -702,8 +708,10 @@ spec:
   dropping all capabilities work.
 - **Metrics** are on the same port under `/metrics`.
 - **Updates** should keep a replica running: `maxUnavailable: 0`. Records are
-  not lost otherwise either, as a starting replica catches up on the last
-  `maxAge`, but they arrive late.
+  not lost otherwise either, as a starting replica catches up on what
+  happened while none was running, up to `maxAge` back, but they arrive
+  late, and events about pods that are gone by then are judged without
+  them.
 
 ## Metrics
 

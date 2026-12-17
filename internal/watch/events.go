@@ -1,6 +1,7 @@
 package watch
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -18,11 +19,25 @@ type Events struct {
 	Cluster string
 	Config  config.Events
 	MaxAge  time.Duration
-	Pods    corelisters.PodLister
+	// Since, when set, is from when on the events found at startup are
+	// reported: the earlier ones were there for a replica that was running
+	// then. That replica dealt with them, and knew things about them that
+	// are gone by now, such as the pod of an event it dropped for being
+	// about a young pod.
+	Since time.Time
+	Pods  corelisters.PodLister
 	// Objects finds what an event is about when that is not a pod; nil
 	// leaves such events without labels.
 	Objects Objects
 	Submit  Submit
+	// Fetch reads a pod from the cluster, and SubmitIncomplete hands over a
+	// record that is completed before it is matched against anything. They
+	// serve events about a pod that the cache does not have, which is so
+	// for a pod made a moment ago: what is said about it at once, as that it
+	// does not fit on any node, gets here before the pod does. Without both
+	// of them such a record goes out with nothing of its pod.
+	Fetch            func(ctx context.Context, namespace, name string) (*corev1.Pod, error)
+	SubmitIncomplete func(rec *model.Record, complete func(ctx context.Context, rec *model.Record))
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 
@@ -68,7 +83,7 @@ func (e *Events) now() time.Time {
 }
 
 // Observe submits a record for an event found when jeblog starts, unless it
-// is of a type that is not collected or older than MaxAge.
+// is of a type that is not collected, older than MaxAge or from before Since.
 func (e *Events) Observe(ev *corev1.Event) {
 	e.observe(nil, ev, true)
 }
@@ -144,7 +159,7 @@ func (e *Events) observe(old, ev *corev1.Event, startup bool) {
 	recent := e.seen.add(strings.Join([]string{obj.Kind, namespace, obj.Name, ev.Reason}, "/"), times, e.now())
 
 	// Each occurrence gets its own record.
-	if startup && e.now().Sub(last) > e.MaxAge {
+	if startup && (e.now().Sub(last) > e.MaxAge || last.Before(e.Since)) {
 		return
 	}
 
@@ -171,6 +186,7 @@ func (e *Events) observe(old, ev *corev1.Event, startup bool) {
 		},
 	}
 
+	unknown := false
 	switch obj.Kind {
 	case "Pod":
 		rec.Pod = obj.Name
@@ -179,14 +195,10 @@ func (e *Events) observe(old, ev *corev1.Event, startup bool) {
 		if _, after, ok := strings.Cut(obj.FieldPath, "{"); ok {
 			rec.Container = strings.TrimSuffix(after, "}")
 		}
-		if e.Pods != nil {
-			if pod, err := e.Pods.Pods(obj.Namespace).Get(obj.Name); err == nil && samePod(pod, obj) {
-				rec.Workload = Workload(pod)
-				rec.Labels = pod.Labels
-				rec.Annotations = pod.Annotations
-				rec.Node = pod.Spec.NodeName
-				rec.PodSince = Since(pod)
-			}
+		if pod := e.cached(obj); pod != nil {
+			attribute(rec, pod)
+		} else {
+			unknown = true
 		}
 	case "Node":
 		rec.Node = obj.Name
@@ -200,7 +212,57 @@ func (e *Events) observe(old, ev *corev1.Event, startup bool) {
 		rec.Node = ev.Source.Host
 	}
 
+	if unknown && e.Fetch != nil && e.SubmitIncomplete != nil {
+		e.SubmitIncomplete(rec, func(ctx context.Context, rec *model.Record) {
+			if pod := e.find(ctx, obj); pod != nil {
+				attribute(rec, pod)
+			}
+		})
+		return
+	}
 	e.Submit(rec, nil)
+}
+
+// fetchTimeout bounds the wait for a pod that is asked for. A record that
+// goes out without its pod is better than one that does not go out.
+const fetchTimeout = 5 * time.Second
+
+// cached returns the pod an event is about when the cache has it.
+func (e *Events) cached(obj corev1.ObjectReference) *corev1.Pod {
+	if e.Pods == nil {
+		return nil
+	}
+	if pod, err := e.Pods.Pods(obj.Namespace).Get(obj.Name); err == nil && samePod(pod, obj) {
+		return pod
+	}
+	return nil
+}
+
+// find returns the pod an event is about, for a record that was made
+// without it, or nil when there is no such pod any more.
+func (e *Events) find(ctx context.Context, obj corev1.ObjectReference) *corev1.Pod {
+	// The record waited for its turn, and the cache may have caught up.
+	if pod := e.cached(obj); pod != nil {
+		return pod
+	}
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	if pod, err := e.Fetch(ctx, obj.Namespace, obj.Name); err == nil && pod != nil && samePod(pod, obj) {
+		return pod
+	}
+	return nil
+}
+
+// attribute fills in what a record about a pod takes from the pod.
+func attribute(rec *model.Record, pod *corev1.Pod) {
+	rec.Workload = Workload(pod)
+	rec.Labels = pod.Labels
+	rec.Annotations = pod.Annotations
+	rec.PodSince = Since(pod)
+	// What the event said of the node stands for a pod that has none yet.
+	if pod.Spec.NodeName != "" {
+		rec.Node = pod.Spec.NodeName
+	}
 }
 
 // samePod reports whether the event is about this pod, and not about an

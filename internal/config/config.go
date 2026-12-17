@@ -56,7 +56,8 @@ type Config struct {
 	// are written in, e.g. Europe/Warsaw. Empty means UTC.
 	Timezone string `json:"timezone"`
 	// MaxAge is how far back jeblog looks. Crashes and events older than this
-	// are ignored, which bounds the catch-up done after a restart.
+	// are ignored, which bounds the catch-up done after a restart. Events
+	// are caught up on only from when jeblog was last running.
 	MaxAge  Duration `json:"maxAge"`
 	Crashes Crashes  `json:"crashes"`
 	Events  Events   `json:"events"`

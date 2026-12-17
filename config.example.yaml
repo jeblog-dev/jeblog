@@ -13,7 +13,8 @@ cluster: production
 timezone: Europe/Warsaw
 
 # How far back jeblog looks when it starts. Crashes and events older than
-# this are ignored.
+# this are ignored. Events are looked for only from when jeblog was last
+# running: a replica that joins others has none to catch up on.
 maxAge: 10m
 
 crashes:

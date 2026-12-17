@@ -8,12 +8,15 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/jeblog-dev/jeblog/internal/config"
 	"github.com/jeblog-dev/jeblog/internal/model"
+	"github.com/jeblog-dev/jeblog/internal/route"
 )
 
 func newEvents(t *testing.T, types []string, pods ...*corev1.Pod) (*Events, *[]*model.Record) {
@@ -94,6 +97,33 @@ func TestObserveEventSkips(t *testing.T) {
 	e.Observe(backOff(1, time.Hour))
 	if len(*got) != 0 {
 		t.Fatalf("submitted %d records, want none", len(*got))
+	}
+}
+
+// What occurred while a replica was running is not reported by one that
+// starts afterwards. It still counts towards how often the event occurs.
+func TestObserveSkipsWhatARunningReplicaSaw(t *testing.T) {
+	e, got := newEvents(t, []string{"Warning"})
+	e.Since = now.Add(-time.Minute)
+
+	before := noMetrics("a", 3, 4*time.Minute, 2*time.Minute)
+	e.Observe(before)
+	if len(*got) != 0 {
+		t.Fatalf("submitted %d records for what occurred before, want none", len(*got))
+	}
+	after := noMetrics("b", 1, 30*time.Second, 30*time.Second)
+	e.Observe(after)
+	if len(*got) != 1 || (*got)[0].ID != "event/b/1" {
+		t.Fatalf("submitted %+v, want the event that occurred since", *got)
+	}
+	if n := (*got)[0].Event.Occurred((*got)[0].Time, 5*time.Minute); n != 4 {
+		t.Errorf("counted %d occurrences, want the three from before and this one", n)
+	}
+
+	// Once jeblog runs, an event is news whenever it is read.
+	e.Changed(before, noMetrics("a", 4, 4*time.Minute, 90*time.Second))
+	if len(*got) != 2 {
+		t.Errorf("an occurrence read while running was not reported: %+v", *got)
 	}
 }
 
@@ -251,5 +281,193 @@ func TestRecordsSayHowLongThePodHasBeenOnItsNode(t *testing.T) {
 	}
 	if len(*crashes) != 1 || !(*crashes)[0].rec.PodSince.Equal(scheduled) {
 		t.Errorf("crashes = %+v, want one dated from the scheduling of the pod", *crashes)
+	}
+}
+
+// cluster makes the watcher ask for the pods its cache does not have. It
+// returns what was asked for and, for each record, the completion it was
+// handed over with, nil for a record that needed none.
+func cluster(e *Events, pods ...*corev1.Pod) (asked *[]string, completions *[]func(context.Context, *model.Record)) {
+	asked, completions = new([]string), new([]func(context.Context, *model.Record))
+	e.Fetch = func(_ context.Context, namespace, name string) (*corev1.Pod, error) {
+		*asked = append(*asked, namespace+"/"+name)
+		for _, p := range pods {
+			if p.Namespace == namespace && p.Name == name {
+				return p, nil
+			}
+		}
+		return nil, apierrors.NewNotFound(corev1.Resource("pods"), name)
+	}
+	submit := e.Submit
+	e.Submit = func(rec *model.Record, enrich func(context.Context, *model.Record)) {
+		*completions = append(*completions, nil)
+		submit(rec, enrich)
+	}
+	e.SubmitIncomplete = func(rec *model.Record, complete func(context.Context, *model.Record)) {
+		*completions = append(*completions, complete)
+		submit(rec, nil)
+	}
+	return asked, completions
+}
+
+// unschedulable is what the scheduler says, in the second in which a pod is
+// made, when the pod fits on no node. It uses the newer events API: no
+// count and no first or last time, only the time of the event.
+func unschedulable(p *corev1.Pod) *corev1.Event {
+	return &corev1.Event{
+		ObjectMeta:          metav1.ObjectMeta{Namespace: p.Namespace, Name: p.Name + ".18a", UID: types.UID("ev-" + p.Name)},
+		InvolvedObject:      corev1.ObjectReference{APIVersion: "v1", Kind: "Pod", Namespace: p.Namespace, Name: p.Name, UID: p.UID},
+		Type:                "Warning",
+		Reason:              "FailedScheduling",
+		Message:             "0/14 nodes are available: 14 Insufficient cpu.",
+		EventTime:           metav1.NewMicroTime(p.CreationTimestamp.Add(300 * time.Millisecond)),
+		ReportingController: "default-scheduler",
+	}
+}
+
+// A pod that was made a moment ago is not in the cache yet when the first
+// event about it is read. The record is completed from the cluster before
+// it is matched, so that an event of a pod's first minutes is known as one.
+func TestEventAboutAPodTheCacheDoesNotHaveYet(t *testing.T) {
+	waiting := config.Match{Kinds: []string{"event"}, Reasons: []string{"FailedScheduling"},
+		PodYoungerThan: config.Duration(5 * time.Minute)}
+	fresh := pod()
+	fresh.Name, fresh.UID = "runner-abc", "uid-runner"
+	fresh.CreationTimestamp = metav1.NewTime(now.Add(-time.Second))
+	fresh.Spec.NodeName = ""
+
+	e, got := newEvents(t, []string{"Warning"})
+	asked, completions := cluster(e, fresh)
+	e.Changed(nil, unschedulable(fresh))
+
+	if len(*got) != 1 || (*completions)[0] == nil {
+		t.Fatalf("submitted %d records, want one with something to complete", len(*got))
+	}
+	rec := (*got)[0]
+	if !rec.PodSince.IsZero() || rec.Labels != nil || rec.Workload != "Pod/runner-abc" || rec.Pod != "runner-abc" {
+		t.Errorf("before it is completed: %+v", rec)
+	}
+	if len(*asked) != 0 {
+		t.Errorf("asked for %v while reading the event; that waits until the record is worked on", *asked)
+	}
+	if route.Matches(waiting, rec, time.UTC) {
+		t.Error("a record without its pod is taken for one of a young pod")
+	}
+
+	(*completions)[0](context.Background(), rec)
+	if len(*asked) != 1 || (*asked)[0] != "shop/runner-abc" {
+		t.Errorf("asked for %v, want the pod once", *asked)
+	}
+	if !rec.PodSince.Equal(fresh.CreationTimestamp.Time) || rec.Labels["app"] != "checkout" ||
+		rec.Workload != "Deployment/checkout" || rec.Node != "" {
+		t.Errorf("after it is completed: %+v", rec)
+	}
+	if !route.Matches(waiting, rec, time.UTC) {
+		t.Error("the event of a pod that was made a second ago is not dropped by podYoungerThan")
+	}
+
+	// The same pod, still without a node after ten minutes, is reported.
+	late := unschedulable(fresh)
+	late.UID, late.EventTime = "ev-late", metav1.NewMicroTime(fresh.CreationTimestamp.Add(10*time.Minute))
+	e.Changed(nil, late)
+	rec = (*got)[1]
+	(*completions)[1](context.Background(), rec)
+	if rec.PodSince.IsZero() || route.Matches(waiting, rec, time.UTC) {
+		t.Errorf("the event of a pod that has waited ten minutes is dropped: %+v", rec)
+	}
+}
+
+func TestEventAboutAPodThatIsNotThere(t *testing.T) {
+	gone := pod()
+	gone.Name, gone.UID = "gone", "uid-gone"
+	replaced := pod()
+	replaced.Name, replaced.UID = "web-0", "uid-new"
+
+	cases := []struct {
+		name  string
+		about *corev1.Pod
+		asks  int
+	}{
+		{"deleted", gone, 1},
+		{"another pod has its name", func() *corev1.Pod { p := replaced.DeepCopy(); p.UID = "uid-old"; return p }(), 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, got := newEvents(t, []string{"Warning"})
+			asked, completions := cluster(e, replaced)
+			e.Changed(nil, unschedulable(tc.about))
+			rec := (*got)[0]
+			if (*completions)[0] == nil {
+				t.Fatal("nothing to complete")
+			}
+			(*completions)[0](context.Background(), rec)
+			if len(*asked) != tc.asks {
+				t.Errorf("asked %d times, want %d", len(*asked), tc.asks)
+			}
+			// As before: reported, with nothing of a pod.
+			if !rec.PodSince.IsZero() || rec.Labels != nil || rec.Workload != "Pod/"+tc.about.Name {
+				t.Errorf("unexpected record: %+v", rec)
+			}
+		})
+	}
+
+	// A cluster that does not answer in time leaves the record as it is.
+	e, got := newEvents(t, []string{"Warning"})
+	_, completions := cluster(e)
+	e.Fetch = func(ctx context.Context, _, _ string) (*corev1.Pod, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	e.Changed(nil, unschedulable(gone))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	(*completions)[0](ctx, (*got)[0])
+	if !(*got)[0].PodSince.IsZero() {
+		t.Errorf("unexpected record: %+v", (*got)[0])
+	}
+}
+
+// The cluster is asked only when there is something to ask.
+func TestPodsAreFetchedOnlyWhenTheCacheLacksThem(t *testing.T) {
+	known := pod()
+	e, got := newEvents(t, []string{"Warning"}, known)
+	asked, completions := cluster(e, known)
+
+	// A pod the cache has.
+	e.Changed(nil, backOff(1, time.Second))
+	// Not a pod at all.
+	e.Changed(nil, noMetrics("a", 1, 0, 0))
+	for i, c := range *completions {
+		if c != nil {
+			t.Errorf("record %d has something to complete: %+v", i, (*got)[i])
+		}
+	}
+
+	// A pod that got into the cache while its record waited for its turn.
+	late := pod()
+	late.Name, late.UID = "late", "uid-late"
+	late.CreationTimestamp = metav1.NewTime(now.Add(-time.Second))
+	e.Changed(nil, unschedulable(late))
+	if (*completions)[2] == nil {
+		t.Fatal("nothing to complete for a pod that is not in the cache")
+	}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	if err := indexer.Add(late); err != nil {
+		t.Fatal(err)
+	}
+	e.Pods = corelisters.NewPodLister(indexer)
+	(*completions)[2](context.Background(), (*got)[2])
+	if len(*asked) != 0 {
+		t.Errorf("asked for %v, though the cache had every pod in the end", *asked)
+	}
+	if (*got)[2].Workload != "Deployment/checkout" || (*got)[2].PodSince.IsZero() {
+		t.Errorf("unexpected record: %+v", (*got)[2])
+	}
+
+	// Without a way to ask, or to hand the question on, nothing changes.
+	e, got = newEvents(t, []string{"Warning"})
+	e.Changed(nil, unschedulable(late))
+	if len(*got) != 1 || (*got)[0].Workload != "Pod/late" {
+		t.Errorf("unexpected records: %+v", *got)
 	}
 }

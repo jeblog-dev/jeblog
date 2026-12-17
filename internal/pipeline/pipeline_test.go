@@ -392,6 +392,52 @@ func TestUnroutedRecordsAreNotEnrichedOrClaimed(t *testing.T) {
 	}
 }
 
+// What a record lacked when it was made is filled in before the record is
+// matched, so that the ignore entries and the routes see all of it.
+func TestRecordsAreCompletedBeforeTheyAreMatched(t *testing.T) {
+	st := newStore()
+	payments, rest := &recorder{}, &recorder{}
+	cfg := &config.Config{
+		Ignore: []config.Match{{Labels: map[string]string{"team": "quiet"}}},
+		Routes: []config.Route{
+			{Name: "payments", Match: config.Match{Labels: map[string]string{"team": "payments"}}, Sinks: []string{"payments"}, Stop: true},
+			{Name: "rest", Sinks: []string{"rest"}},
+		},
+	}
+	h := startWith(t, replica{st, "a"}, nil, map[string]sink.Sink{"payments": payments, "rest": rest}, time.Minute,
+		func(o *Options) { o.Router = route.New(cfg) })
+
+	var completed atomic.Int32
+	label := func(team string) Completer {
+		return func(_ context.Context, rec *model.Record) {
+			completed.Add(1)
+			if team != "" {
+				rec.Labels = map[string]string{"team": team}
+			}
+		}
+	}
+	event := func(id string) *model.Record {
+		return &model.Record{ID: id, Kind: model.KindEvent, Namespace: "shop", Event: &model.Event{Type: "Warning"}}
+	}
+	h.pipe.SubmitIncomplete(h.ctx, event("quiet"), label("quiet"))
+	h.pipe.SubmitIncomplete(h.ctx, event("payments"), label("payments"))
+	h.pipe.SubmitIncomplete(h.ctx, event("unknown"), label(""))
+	// The same record once more, as from a watch that started over.
+	h.pipe.SubmitIncomplete(h.ctx, event("payments"), label("payments"))
+
+	eventually(t, "the deliveries", func() bool { return payments.count() == 1 && rest.count() == 1 })
+	h.stop()
+	if payments.got[0].ID != "payments" || rest.got[0].ID != "unknown" {
+		t.Errorf("payments got %s, the rest got %s", payments.got[0].ID, rest.got[0].ID)
+	}
+	if n := completed.Load(); n != 3 {
+		t.Errorf("completed %d times, want once for each record", n)
+	}
+	if _, ok := st.claims["record/quiet"]; ok {
+		t.Error("an ignored record was claimed")
+	}
+}
+
 func TestEnrichmentHappensBeforeDelivery(t *testing.T) {
 	out := &recorder{}
 	h := start(t, replica{newStore(), "a"}, routesAll("out"), map[string]sink.Sink{"out": out}, time.Minute)
