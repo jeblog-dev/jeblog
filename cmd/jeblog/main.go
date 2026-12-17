@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,12 +25,14 @@ import (
 	_ "time/tzdata"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
 	apiwatch "k8s.io/apimachinery/pkg/watch"
+	autoscalingv2client "k8s.io/client-go/kubernetes/typed/autoscaling/v2"
 	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
@@ -203,7 +206,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 		// What events are about besides pods, for its labels.
 		found := watch.Objects{}
 		for _, kind := range watch.ObjectKinds {
-			c, err := newObjectCache(log, client.Metadata(), kind)
+			c, err := newObjectCache(log, client, kind)
 			if err != nil {
 				return err
 			}
@@ -304,6 +307,8 @@ func shutdown(ctx context.Context, log *slog.Logger, server *http.Server, pipeDo
 type clients interface {
 	CoreV1() corev1client.CoreV1Interface
 	CoordinationV1() coordinationv1client.CoordinationV1Interface
+	// AutoscalingV2 reads the autoscalers, which say what they scale.
+	AutoscalingV2() autoscalingv2client.AutoscalingV2Interface
 	// Metadata reads the metadata of objects of any kind, and nothing else
 	// of them.
 	Metadata() metadata.Interface
@@ -312,6 +317,7 @@ type clients interface {
 type api struct {
 	core         *corev1client.CoreV1Client
 	coordination *coordinationv1client.CoordinationV1Client
+	autoscaling  *autoscalingv2client.AutoscalingV2Client
 	metadata     metadata.Interface
 }
 
@@ -319,7 +325,8 @@ func (a *api) CoreV1() corev1client.CoreV1Interface { return a.core }
 func (a *api) CoordinationV1() coordinationv1client.CoordinationV1Interface {
 	return a.coordination
 }
-func (a *api) Metadata() metadata.Interface { return a.metadata }
+func (a *api) AutoscalingV2() autoscalingv2client.AutoscalingV2Interface { return a.autoscaling }
+func (a *api) Metadata() metadata.Interface                              { return a.metadata }
 
 // newAPI builds the clients on one connection pool. They also share the rate
 // limiter, which the configuration carries.
@@ -336,11 +343,15 @@ func newAPI(cfg *rest.Config) (*api, error) {
 	if err != nil {
 		return nil, err
 	}
+	autoscaling, err := autoscalingv2client.NewForConfigAndClient(cfg, httpClient)
+	if err != nil {
+		return nil, err
+	}
 	meta, err := metadata.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
 		return nil, err
 	}
-	return &api{core: core, coordination: coordination, metadata: meta}, nil
+	return &api{core: core, coordination: coordination, autoscaling: autoscaling, metadata: meta}, nil
 }
 
 type (
@@ -370,7 +381,7 @@ const objectsTimeout = 30 * time.Second
 // lastApplied is where kubectl apply keeps a copy of the whole manifest.
 const lastApplied = "kubectl.kubernetes.io/last-applied-configuration"
 
-// objectCache is the metadata of the objects of one kind.
+// objectCache is what records need of the objects of one kind.
 type objectCache struct {
 	kind     watch.ObjectKind
 	informer cache.SharedIndexInformer
@@ -379,14 +390,24 @@ type objectCache struct {
 	refused chan struct{}
 }
 
-// newObjectCache returns a cache of the metadata of the objects of a kind.
-// Only their metadata is asked for, so a status that changes all day costs
-// little, and of that only what records can use is kept.
-func newObjectCache(log *slog.Logger, client metadata.Interface, kind watch.ObjectKind) (*objectCache, error) {
-	all := client.Resource(kind.Resource)
-	informer, err := newInformer(client, &metav1.PartialObjectMetadata{}, slim,
-		func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) { return all.List(ctx, o) },
-		func(ctx context.Context, o metav1.ListOptions) (apiwatch.Interface, error) { return all.Watch(ctx, o) })
+// newObjectCache returns a cache of the objects of a kind. Only their
+// metadata is asked for, so a status that changes all day costs little, and
+// of that only what records can use is kept. An autoscaler is read whole,
+// because what it scales is not in its metadata, and cut down to that.
+func newObjectCache(log *slog.Logger, client clients, kind watch.ObjectKind) (*objectCache, error) {
+	var informer cache.SharedIndexInformer
+	var err error
+	if kind.Kind == watch.Autoscaler {
+		all := client.AutoscalingV2().HorizontalPodAutoscalers(metav1.NamespaceAll)
+		informer, err = newInformer(client, &autoscalingv2.HorizontalPodAutoscaler{}, slim,
+			func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) { return all.List(ctx, o) },
+			func(ctx context.Context, o metav1.ListOptions) (apiwatch.Interface, error) { return all.Watch(ctx, o) })
+	} else {
+		all := client.Metadata().Resource(kind.Resource)
+		informer, err = newInformer(client.Metadata(), &metav1.PartialObjectMetadata{}, slim,
+			func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) { return all.List(ctx, o) },
+			func(ctx context.Context, o metav1.ListOptions) (apiwatch.Interface, error) { return all.Watch(ctx, o) })
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -419,6 +440,17 @@ func slim(obj any) (any, error) {
 		}
 		if a := o.GetAnnotations(); a[lastApplied] != "" {
 			delete(a, lastApplied)
+		}
+	}
+	if hpa, ok := obj.(*autoscalingv2.HorizontalPodAutoscaler); ok {
+		// What it scales is all that is read of it besides its metadata.
+		// Written only when there is something to drop.
+		target := hpa.Spec.ScaleTargetRef
+		if !reflect.DeepEqual(hpa.Spec, autoscalingv2.HorizontalPodAutoscalerSpec{ScaleTargetRef: target}) {
+			hpa.Spec = autoscalingv2.HorizontalPodAutoscalerSpec{ScaleTargetRef: target}
+		}
+		if !reflect.DeepEqual(hpa.Status, autoscalingv2.HorizontalPodAutoscalerStatus{}) {
+			hpa.Status = autoscalingv2.HorizontalPodAutoscalerStatus{}
 		}
 	}
 	return obj, nil

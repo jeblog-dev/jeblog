@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -47,6 +49,22 @@ func labelled(apiVersion, kind, name, team string) *metav1.PartialObjectMetadata
 		TypeMeta: metav1.TypeMeta{APIVersion: apiVersion, Kind: kind},
 		ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: name, UID: types.UID("uid-" + name),
 			Labels: map[string]string{"team": team}},
+	}
+}
+
+// autoscaler returns an autoscaler of a deployment, labelled the way KEDA
+// labels the ones it makes, and with a team when one is given.
+func autoscaler(name, deployment, team string) *autoscalingv2.HorizontalPodAutoscaler {
+	labels := map[string]string{"app.kubernetes.io/managed-by": "keda-operator"}
+	if team != "" {
+		labels["team"] = team
+	}
+	return &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: name, UID: types.UID("uid-" + name), Labels: labels},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Name: deployment},
+			MaxReplicas:    10,
+		},
 	}
 }
 
@@ -94,18 +112,32 @@ func awaitRecords(t *testing.T, out *syncBuffer, want int) {
 }
 
 // An event about a workload or an autoscaler is matched by the labels of
-// that object, and delivered with them.
+// that object, and delivered with them. An autoscaler has those of what it
+// scales as well.
 func TestEventsGoByTheLabelsOfWhatTheyAreAbout(t *testing.T) {
 	client := newCluster(
 		labelled("apps/v1", "Deployment", "checkout", "payments"),
-		labelled("autoscaling/v2", "HorizontalPodAutoscaler", "search", "quiet"),
+		labelled("apps/v1", "Deployment", "search", "quiet"),
 	)
+	for _, hpa := range []*autoscalingv2.HorizontalPodAutoscaler{
+		autoscaler("keda-hpa-checkout", "checkout", ""),
+		autoscaler("keda-hpa-search", "search", ""),
+		autoscaler("own", "checkout", "quiet"),
+	} {
+		if _, err := client.AutoscalingV2().HorizontalPodAutoscalers("shop").Create(context.Background(), hpa, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	out := &syncBuffer{}
 	_, stop := replica(t, objectsConfig(t), client, out)
 
 	for _, ev := range []*corev1.Event{
 		warning("apps/v1", "Deployment", "checkout"),
-		warning("autoscaling/v2", "HorizontalPodAutoscaler", "search"),
+		warning("autoscaling/v2", "HorizontalPodAutoscaler", "keda-hpa-checkout"),
+		// Ignored by the team of the deployment it scales.
+		warning("autoscaling/v2", "HorizontalPodAutoscaler", "keda-hpa-search"),
+		// Ignored by its own team, whatever that of its deployment.
+		warning("autoscaling/v2", "HorizontalPodAutoscaler", "own"),
 		// Cleaned up before its event was read.
 		warning("batch/v1", "Job", "backup-28381"),
 	} {
@@ -113,15 +145,19 @@ func TestEventsGoByTheLabelsOfWhatTheyAreAbout(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	awaitRecords(t, out, 2)
+	awaitRecords(t, out, 3)
 	stop()
 
 	by := map[string]model.Record{}
 	for _, r := range out.records(t) {
 		by[r.Workload] = r
 	}
-	if len(by) != 2 {
-		t.Fatalf("delivered records about %d objects, want 2: %+v", len(by), by)
+	if len(by) != 3 {
+		t.Fatalf("delivered records about %d objects, want 3: %+v", len(by), by)
+	}
+	if r, ok := by["HorizontalPodAutoscaler/keda-hpa-checkout"]; !ok || r.Labels["team"] != "payments" ||
+		r.Labels["app.kubernetes.io/managed-by"] != "keda-operator" {
+		t.Errorf("the event about the autoscaler: %+v, want it with its labels and those of its deployment", r)
 	}
 	if r, ok := by["Deployment/checkout"]; !ok || r.Labels["team"] != "payments" {
 		t.Errorf("the event about the deployment: %+v, want it with the labels of the deployment", r)
@@ -135,9 +171,11 @@ func TestEventsGoByTheLabelsOfWhatTheyAreAbout(t *testing.T) {
 // ever, says so once, and reports events without labels.
 func TestStartDoesNotWaitForWhatItMayNotRead(t *testing.T) {
 	client := newCluster(labelled("apps/v1", "Deployment", "checkout", "quiet"))
-	client.objects.PrependReactor("list", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+	refuse := func(action clienttesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(action.GetResource().GroupResource(), "", errors.New("not allowed"))
-	})
+	}
+	client.objects.PrependReactor("list", "*", refuse)
+	client.PrependReactor("list", "horizontalpodautoscalers", refuse)
 	out := &syncBuffer{}
 	started := time.Now()
 	logged, stop := replica(t, objectsConfig(t), client, out)
@@ -176,7 +214,7 @@ func TestStartWaitsForObjectsOnlySoLong(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(logged, nil))
 	var caches []*objectCache
 	for _, kind := range watch.ObjectKinds[:2] {
-		c, err := newObjectCache(log, client.Metadata(), kind)
+		c, err := newObjectCache(log, client, kind)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -224,5 +262,25 @@ func TestSlim(t *testing.T) {
 	bare := &metav1.PartialObjectMetadata{}
 	if _, err := slim(bare); err != nil || bare.Annotations != nil {
 		t.Errorf("an object without annotations: %+v, %v", bare, err)
+	}
+
+	// Of an autoscaler, what it scales is kept too, and nothing else.
+	hpa := autoscaler("keda-hpa-checkout", "checkout", "payments")
+	hpa.Annotations = map[string]string{lastApplied: "{}"}
+	min := int32(2)
+	hpa.Spec.MinReplicas = &min
+	hpa.Spec.Metrics = []autoscalingv2.MetricSpec{{Type: autoscalingv2.ResourceMetricSourceType}}
+	hpa.Status = autoscalingv2.HorizontalPodAutoscalerStatus{CurrentReplicas: 3, DesiredReplicas: 4,
+		Conditions: []autoscalingv2.HorizontalPodAutoscalerCondition{{Type: autoscalingv2.ScalingActive}}}
+	if _, err := slim(hpa); err != nil {
+		t.Fatal(err)
+	}
+	want := autoscalingv2.HorizontalPodAutoscalerSpec{
+		ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "checkout"}}
+	if !reflect.DeepEqual(hpa.Spec, want) || !reflect.DeepEqual(hpa.Status, autoscalingv2.HorizontalPodAutoscalerStatus{}) {
+		t.Errorf("spec = %+v, status = %+v, want only what is scaled", hpa.Spec, hpa.Status)
+	}
+	if hpa.Labels["team"] != "payments" || len(hpa.Annotations) != 0 || hpa.Name != "keda-hpa-checkout" {
+		t.Errorf("unexpected metadata: %+v", hpa.ObjectMeta)
 	}
 }

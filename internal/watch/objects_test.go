@@ -1,9 +1,11 @@
 package watch
 
 import (
+	"maps"
 	"testing"
 	"time"
 
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -152,5 +154,102 @@ func TestEventsAboutPodsKeepTheLabelsOfThePod(t *testing.T) {
 	e.Observe(backOff(1, time.Second))
 	if rec := (*got)[0]; rec.Labels["app"] != "checkout" || rec.Labels["team"] != "" {
 		t.Errorf("labels = %v, want those of the pod", rec.Labels)
+	}
+}
+
+// scaler returns an autoscaler, as it is read from the cluster, of the
+// object named by apiVersion, kind and name.
+func scaler(apiVersion, kind, name string, labels map[string]string) *autoscalingv2.HorizontalPodAutoscaler {
+	return &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: "keda-hpa-checkout", UID: "uid-hpa", Labels: labels,
+			Annotations: map[string]string{"example.com/made-by": "keda"}},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{APIVersion: apiVersion, Kind: kind, Name: name}},
+	}
+}
+
+// An autoscaler that a tool made is labelled as the tool sees fit. It
+// speaks for what it scales, so the labels of that come with its own.
+func TestAutoscalerHasTheLabelsOfWhatItScales(t *testing.T) {
+	keda := map[string]string{"app.kubernetes.io/managed-by": "keda-operator", "scaledobject.keda.sh/name": "checkout"}
+	team := map[string]string{"team": "payments", "app.kubernetes.io/managed-by": "Helm"}
+	both := map[string]string{"team": "payments", "app.kubernetes.io/managed-by": "keda-operator", "scaledobject.keda.sh/name": "checkout"}
+
+	deployment := object("apps/v1", "Deployment", "checkout", "uid-d", team)
+	statefulSet := object("apps/v1", "StatefulSet", "checkout", "uid-s", team)
+	elsewhere := object("apps/v1", "Deployment", "checkout", "uid-e", team)
+	elsewhere.Namespace = "blog"
+	unlabelled := object("apps/v1", "Deployment", "plain", "uid-p", nil)
+	unlabelled.Annotations = nil
+
+	cases := []struct {
+		name            string
+		hpa             *autoscalingv2.HorizontalPodAutoscaler
+		others          []*metav1.PartialObjectMetadata
+		want            map[string]string
+		wantAnnotations map[string]string
+	}{
+		{"a deployment", scaler("apps/v1", "Deployment", "checkout", keda),
+			[]*metav1.PartialObjectMetadata{deployment}, both,
+			map[string]string{"example.com/team": "payments", "example.com/made-by": "keda"}},
+		{"a stateful set", scaler("apps/v1", "StatefulSet", "checkout", keda),
+			[]*metav1.PartialObjectMetadata{deployment, statefulSet}, both,
+			map[string]string{"example.com/team": "payments", "example.com/made-by": "keda"}},
+		{"a target named without a version", scaler("", "Deployment", "checkout", keda),
+			[]*metav1.PartialObjectMetadata{deployment}, both,
+			map[string]string{"example.com/team": "payments", "example.com/made-by": "keda"}},
+		{"an autoscaler without labels", scaler("apps/v1", "Deployment", "checkout", nil),
+			[]*metav1.PartialObjectMetadata{deployment}, team,
+			map[string]string{"example.com/team": "payments", "example.com/made-by": "keda"}},
+		{"a target without labels", scaler("apps/v1", "Deployment", "plain", keda),
+			[]*metav1.PartialObjectMetadata{unlabelled}, keda,
+			map[string]string{"example.com/made-by": "keda"}},
+		{"a target that is gone", scaler("apps/v1", "Deployment", "checkout", keda),
+			nil, keda, map[string]string{"example.com/made-by": "keda"}},
+		{"a target in another namespace only", scaler("apps/v1", "Deployment", "checkout", keda),
+			[]*metav1.PartialObjectMetadata{elsewhere}, keda, map[string]string{"example.com/made-by": "keda"}},
+		{"a target of a kind that is not looked up", scaler("argoproj.io/v1alpha1", "Rollout", "checkout", keda),
+			[]*metav1.PartialObjectMetadata{deployment}, keda, map[string]string{"example.com/made-by": "keda"}},
+		{"a target of the same kind in another group", scaler("example.com/v1", "Deployment", "checkout", keda),
+			[]*metav1.PartialObjectMetadata{deployment}, keda, map[string]string{"example.com/made-by": "keda"}},
+		{"an autoscaler of an autoscaler", scaler("autoscaling/v2", "HorizontalPodAutoscaler", "keda-hpa-checkout", keda),
+			[]*metav1.PartialObjectMetadata{deployment}, keda, map[string]string{"example.com/made-by": "keda"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, got := newEvents(t, []string{"Warning"})
+			e.Objects = known(t, tc.others...)
+			if err := e.Objects[Autoscaler].Add(tc.hpa); err != nil {
+				t.Fatal(err)
+			}
+			before := maps.Clone(tc.hpa.Labels)
+			e.Changed(nil, about("autoscaling/v2", Autoscaler, "keda-hpa-checkout", "uid-hpa"))
+
+			rec := (*got)[0]
+			if !maps.Equal(rec.Labels, tc.want) {
+				t.Errorf("labels = %v, want %v", rec.Labels, tc.want)
+			}
+			if !maps.Equal(rec.Annotations, tc.wantAnnotations) {
+				t.Errorf("annotations = %v, want %v", rec.Annotations, tc.wantAnnotations)
+			}
+			if rec.Workload != "HorizontalPodAutoscaler/keda-hpa-checkout" {
+				t.Errorf("workload = %q", rec.Workload)
+			}
+			// What is in the caches is read by others and stays as it is.
+			if !maps.Equal(tc.hpa.Labels, before) || len(team) != 2 || team["app.kubernetes.io/managed-by"] != "Helm" {
+				t.Errorf("the labels in the caches were written to: %v, %v", tc.hpa.Labels, team)
+			}
+		})
+	}
+
+	// The team of the deployment sends the events of its autoscaler the same way.
+	e, got := newEvents(t, []string{"Warning"})
+	e.Objects = known(t, deployment)
+	if err := e.Objects[Autoscaler].Add(scaler("apps/v1", "Deployment", "checkout", keda)); err != nil {
+		t.Fatal(err)
+	}
+	e.Changed(nil, about("autoscaling/v2", Autoscaler, "keda-hpa-checkout", "uid-hpa"))
+	if !route.Matches(config.Match{Labels: map[string]string{"team": "payments"}}, (*got)[0], time.UTC) {
+		t.Error("the event of the autoscaler does not match by the team of its deployment")
 	}
 }

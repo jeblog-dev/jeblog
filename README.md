@@ -191,7 +191,7 @@ count and a duration; `hours` and `excludeHours` are described
 | `reasons` | `[OOMKilled]` | The termination reason of a crash, or the reason of an event. |
 | `messageContains` | `["pull QPS exceeded"]` | Records whose message has one of these in it, in any case. |
 | `eventTypes` | `[Warning]` | The type of an event. |
-| `labels` | `{tier: critical}` | Labels of the pod or, for an event about a workload or an autoscaler, of that object. Exact match. |
+| `labels` | `{tier: critical}` | Labels of the pod or, for an event about a workload or an autoscaler, of that object; an autoscaler has those of what it scales as well. Exact match. |
 | `annotations` | `{example.com/team: payments}` | Annotations of the same object, exact match. |
 | `podYoungerThan` | `5m` | Records about a pod that got to its node less than this long before. |
 | `eventYoungerThan` | `5m` | Events that first occurred less than this long before: those that have not been going on for long. |
@@ -260,6 +260,13 @@ DaemonSet, Job, CronJob or HorizontalPodAutoscaler. Set them there
 (`metadata`) as well, or the events of one application end up in two
 places. A ReplicaSet takes its labels from the pod template of its
 Deployment, and a Job from the job template of its CronJob.
+
+An autoscaler has the labels and annotations of what it scales
+(`spec.scaleTargetRef`) besides its own, when that is one of the kinds
+above. Autoscalers are often made by a tool, KEDA for one, that labels them
+its own way; like this their events still go where those of the workload
+go. Where the autoscaler and its target both have a label, the one of the
+autoscaler counts.
 
 An object that is gone when its event is read, such as a Job that was
 cleaned up, is reported without labels. So is everything else: an event
@@ -546,7 +553,7 @@ Nothing else.
 | `pods`: get, list, watch (cluster) | Seeing containers terminate; naming the workload, node and labels in a record about a pod. |
 | `pods/log`: get (cluster) | The last log lines of a crashed container. |
 | `events`: get, list, watch (cluster) | The events. Not needed with `events.enabled: false`. |
-| `deployments`, `replicasets`, `statefulsets`, `daemonsets` (apps), `jobs`, `cronjobs` (batch), `horizontalpodautoscalers` (autoscaling): get, list, watch (cluster) | The labels and annotations of what an event is about when that is not a pod. Only the metadata is asked for and kept. Not needed with `events.enabled: false`. |
+| `deployments`, `replicasets`, `statefulsets`, `daemonsets` (apps), `jobs`, `cronjobs` (batch), `horizontalpodautoscalers` (autoscaling): get, list, watch (cluster) | The labels and annotations of what an event is about when that is not a pod. Only the metadata is asked for; an autoscaler is read whole, for what it scales, and nothing else of it is kept. Not needed with `events.enabled: false`. |
 | `leases`: get, list, create, update, delete (own namespace) | How the replicas agree on which of them delivers a record, and the heartbeat. |
 
 Without access to Leases jeblog still delivers, and says so in its log, but

@@ -183,7 +183,8 @@ sinks:
 #   reasons:           OOMKilled, Error, BackOff, Unhealthy, ...
 #   eventTypes:        Warning, Normal
 #   labels:            labels of the pod or, for an event about a workload or
-#                      an autoscaler, of that object; exact match
+#                      an autoscaler, of that object, an autoscaler having
+#                      those of what it scales as well; exact match
 routes:
   # Keep a record of everything.
   - name: everything

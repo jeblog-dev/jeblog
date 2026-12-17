@@ -194,10 +194,7 @@ func (e *Events) observe(old, ev *corev1.Event, startup bool) {
 		rec.Workload = obj.Kind + "/" + obj.Name
 		// An object that is gone by now, as a Job that was cleaned up, is
 		// reported all the same, without them.
-		if about := e.Objects.find(obj); about != nil {
-			rec.Labels = about.GetLabels()
-			rec.Annotations = about.GetAnnotations()
-		}
+		rec.Labels, rec.Annotations = e.Objects.describe(obj)
 	}
 	if rec.Node == "" {
 		rec.Node = ev.Source.Host

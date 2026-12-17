@@ -15,7 +15,7 @@ rules:
     resources: [pods/log]
     verbs: [get]
   # What events are about besides pods, for the labels in a record. Only
-  # the metadata of these is asked for.
+  # the metadata of these is asked for, and of an autoscaler what it scales.
   - apiGroups: [apps]
     resources: [deployments, replicasets, statefulsets, daemonsets]
     verbs: [get, list, watch]
