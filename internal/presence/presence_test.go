@@ -3,6 +3,7 @@ package presence
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -496,35 +497,257 @@ func TestConcurrentJoinsAgreeOnWhoBeginsTheUpdate(t *testing.T) {
 	}
 }
 
-// A replica that is about to start can ask when jeblog was last running,
-// without leaving a trace of itself.
-func TestLastAlive(t *testing.T) {
+// settling makes the heartbeat of a replica carry what upTo holds.
+func settling(h *Heartbeat, upTo *string, types ...string) *Heartbeat {
+	return h.Settling(types, func() string { return *upTo }, 15*time.Minute)
+}
+
+func marks(t *testing.T, h *Heartbeat) []Mark {
+	t.Helper()
+	got, err := h.Marks(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// Each replica says how far it has come with the events, and a replica
+// that is about to start can read that without leaving a trace of itself.
+func TestMarks(t *testing.T) {
 	client, clk, replica := setup(t)
 	ctx := context.Background()
+	none := ""
+	asking := settling(replica("new"), &none, "Warning")
 
-	alive, err := replica("b").LastAlive(ctx)
-	if err != nil || !alive.IsZero() {
-		t.Fatalf("without a heartbeat: %v, %v, want no time", alive, err)
+	if got := marks(t, asking); len(got) != 0 {
+		t.Fatalf("without a heartbeat: %+v, want nothing", got)
 	}
 	if leases, _ := client.CoordinationV1().Leases("jeblog").List(ctx, metav1.ListOptions{}); len(leases.Items) != 0 {
 		t.Fatalf("asking left %d leases behind", len(leases.Items))
 	}
 
-	beat(t, replica("a"))
-	renewed := clk.Now()
-	clk.Advance(4 * time.Minute)
-	if alive, err = replica("b").LastAlive(ctx); err != nil || !alive.Equal(renewed) {
-		t.Errorf("LastAlive = %v, %v, want the last renewal at %v", alive, err, renewed)
+	upToA, upToB := "", "90"
+	a, b := settling(replica("a"), &upToA, "Warning"), settling(replica("b"), &upToB, "Warning")
+	beat(t, a)
+	if got := marks(t, asking); len(got) != 0 {
+		t.Fatalf("a replica that cannot say wrote %+v", got)
 	}
-	// Asking is not a sign of life.
-	if alive, err = replica("b").LastAlive(ctx); err != nil || !alive.Equal(renewed) {
-		t.Errorf("LastAlive = %v, %v after asking, want %v still", alive, err, renewed)
+	upToA = "100"
+	beat(t, a)
+	saidA := clk.Now()
+	clk.Advance(10 * time.Second)
+	beat(t, b)
+	saidB := clk.Now()
+	got := marks(t, asking)
+	if len(got) != 2 || got[0].UpTo != "100" || !got[0].At.Equal(saidA) || got[1].UpTo != "90" || !got[1].At.Equal(saidB) {
+		t.Fatalf("marks = %+v, want that of each replica, the latest last", got)
+	}
+
+	// A replica keeps what the others said, and says its own again.
+	upToA = "120"
+	clk.Advance(10 * time.Second)
+	beat(t, a)
+	if got := marks(t, asking); len(got) != 2 || got[0].UpTo != "90" || got[1].UpTo != "120" || !got[1].At.Equal(clk.Now()) {
+		t.Fatalf("marks = %+v, want 90 and then 120", got)
+	}
+	// One that cannot say any more takes back what it said.
+	upToB = ""
+	beat(t, b)
+	if got := marks(t, asking); len(got) != 1 || got[0].UpTo != "120" {
+		t.Fatalf("marks = %+v, want that of a only", got)
+	}
+
+	// The mark of a replica that is gone stays for a while, as it is still
+	// true, and goes when it has nothing left to tell.
+	upToB = "130"
+	beat(t, b)
+	clk.Advance(14 * time.Minute)
+	beat(t, b)
+	if got := marks(t, asking); len(got) != 2 {
+		t.Fatalf("marks = %+v, want that of the replica that is gone kept", got)
+	}
+	clk.Advance(2 * time.Minute)
+	beat(t, b)
+	if got := marks(t, asking); len(got) != 1 || got[0].UpTo != "130" {
+		t.Fatalf("marks = %+v, want that of the replica that is gone forgotten", got)
+	}
+
+	// A replica that does not collect events leaves it all alone.
+	clk.Advance(time.Hour)
+	beat(t, replica("c"))
+	if got := marks(t, asking); len(got) != 1 {
+		t.Fatalf("marks = %+v after the heartbeat of a replica without events", got)
 	}
 
 	client.PrependReactor("get", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("the API server is away")
 	})
-	if alive, err = replica("b").LastAlive(ctx); err == nil || !alive.IsZero() {
-		t.Errorf("LastAlive = %v, %v, want the error", alive, err)
+	if got, err := asking.Marks(ctx); err == nil || got != nil {
+		t.Errorf("Marks = %+v, %v, want the error", got, err)
+	}
+}
+
+// A mark says nothing of the types of events that its replica did not
+// collect.
+func TestMarksOfTheTypesCollected(t *testing.T) {
+	_, _, replica := setup(t)
+	warnings, both := "100", "200"
+	beat(t, settling(replica("warnings"), &warnings, "Warning"))
+	beat(t, settling(replica("both"), &both, "Warning", "Normal"))
+	none := ""
+
+	for _, c := range []struct {
+		types []string
+		want  []string
+	}{
+		{[]string{"Warning"}, []string{"100", "200"}},
+		{[]string{"Normal", "Warning"}, []string{"200"}},
+		{[]string{"Normal"}, []string{"200"}},
+		{nil, nil},
+	} {
+		var got []string
+		for _, m := range marks(t, settling(replica("new"), &none, c.types...)) {
+			got = append(got, m.UpTo)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, c.want) {
+			t.Errorf("a replica that collects %v goes by %v, want %v", c.types, got, c.want)
+		}
+	}
+}
+
+// What cannot be read says nothing, and does not stop the heartbeat.
+func TestMarksThatCannotBeRead(t *testing.T) {
+	client, _, replica := setup(t)
+	ctx := context.Background()
+	upTo := "100"
+	a := settling(replica("a"), &upTo, "Warning")
+	beat(t, a)
+	lease, err := client.CoordinationV1().Leases("jeblog").Get(ctx, leaseName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Annotations[annotationSettled] = "{not json"
+	if _, err := client.CoordinationV1().Leases("jeblog").Update(ctx, lease, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := marks(t, a); len(got) != 0 {
+		t.Fatalf("marks = %+v, want nothing", got)
+	}
+	beat(t, a)
+	if got := marks(t, a); len(got) != 1 || got[0].UpTo != "100" {
+		t.Fatalf("marks = %+v, want that of the replica written again", got)
+	}
+}
+
+// Taking over a heartbeat that ran out keeps what the replicas that are
+// gone said: it is what a start after an outage goes by.
+func TestStartOfTheServiceKeepsTheMarks(t *testing.T) {
+	_, clk, replica := setup(t)
+	upTo, none := "100", ""
+	beat(t, settling(replica("a"), &upTo, "Warning"))
+	clk.Advance(5 * time.Minute)
+
+	b := settling(replica("b"), &none, "Warning")
+	var seen observation
+	if start, decided := look(t, b, &seen); !decided || !start.Service {
+		t.Fatalf("start = %+v, decided %v; want a start of the service", start, decided)
+	}
+	if got := marks(t, b); len(got) != 1 || got[0].UpTo != "100" {
+		t.Fatalf("marks = %+v, want that of the replica that ran before", got)
+	}
+}
+
+// The word of a running replica is said again with every heartbeat, also
+// when it has not come any further: by its time a replica that starts
+// tells whether anybody is running.
+func TestMarkIsSaidAgainWithEveryHeartbeat(t *testing.T) {
+	_, clk, replica := setup(t)
+	upTo := "100"
+	a := settling(replica("a"), &upTo, "Warning")
+	beat(t, a)
+	clk.Advance(10 * time.Second)
+	beat(t, a)
+	if got := marks(t, a); len(got) != 1 || got[0].UpTo != "100" || !got[0].At.Equal(clk.Now()) {
+		t.Fatalf("marks = %+v, want the same word said at %v", got, clk.Now())
+	}
+}
+
+// Whatever stands in the annotation, the heartbeat goes on.
+func TestHeartbeatSurvivesWhatIsWrittenForTheMarks(t *testing.T) {
+	for _, value := range []string{"null", " null ", "{}", "[]", `{"x":null}`, "garbage", ""} {
+		client, _, replica := setup(t)
+		ctx := context.Background()
+		upTo := "100"
+		a := settling(replica("a"), &upTo, "Warning")
+		beat(t, a)
+		lease, err := client.CoordinationV1().Leases("jeblog").Get(ctx, leaseName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease.Annotations[annotationSettled] = value
+		if _, err := client.CoordinationV1().Leases("jeblog").Update(ctx, lease, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		beat(t, a)
+		if got := marks(t, a); len(got) != 1 || got[0].UpTo != "100" {
+			t.Errorf("after %q stood there: marks = %+v, want that of the replica", value, got)
+		}
+	}
+}
+
+// A replica that stops says once more how far it has come, if the others
+// know of it at all.
+func TestLastWord(t *testing.T) {
+	client, clk, replica := setup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	upTo := "100"
+	a := settling(replica("a"), &upTo, "Warning")
+
+	// It never ran: it says nothing.
+	if err := a.Last(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := marks(t, a); len(got) != 0 {
+		t.Fatalf("a replica that never ran said %+v", got)
+	}
+
+	done := make(chan struct{})
+	go func() { defer close(done); a.Run(ctx, nil) }()
+	for deadline := time.Now().Add(5 * time.Second); len(marks(t, a)) == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the replica never said anything")
+		}
+	}
+	cancel()
+	<-done
+	upTo = "130"
+	clk.Advance(3 * time.Second)
+	if err := a.Last(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := marks(t, a); len(got) != 1 || got[0].UpTo != "130" || !got[0].At.Equal(clk.Now()) {
+		t.Fatalf("marks = %+v, want the last word of the replica", got)
+	}
+
+	// A replica that does not collect events has nothing to say, and does
+	// not make the service look alive any longer than it was. Its context is
+	// over, so it beats once and returns.
+	b := replica("b")
+	b.Run(ctx, nil)
+	ran := clk.Now()
+	clk.Advance(time.Minute)
+	if err := b.Last(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := marks(t, a); len(got) != 1 || got[0].At.After(ran) {
+		t.Fatalf("marks = %+v after the last word of a replica without events", got)
+	}
+	lease, err := client.CoordinationV1().Leases("jeblog").Get(context.Background(), leaseName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lease.Spec.RenewTime.Time; !got.Equal(ran) {
+		t.Fatalf("the heartbeat was renewed at %v, want it left as it was at %v", got, ran)
 	}
 }

@@ -123,6 +123,17 @@ func do(client *http.Client, req *http.Request, what string) ([]byte, error) {
 	return data, nil
 }
 
+// hint is what a message says after the record's own words when the record
+// is of a kind that is usually nothing to act on: why, and how to be rid of
+// such records. It is empty for a record without a hint.
+func hint(rec *model.Record) string {
+	if rec.Hint == nil {
+		return ""
+	}
+	return fmt.Sprintf("Hint: %s To drop records like this one, add an entry with hints: [%s] to ignore.",
+		rec.Hint.Text, rec.Hint.Name)
+}
+
 // summary is the one-line description of a record used as the subject of a
 // mail and the message of an alert, e.g.
 // "[prod] OOMKilled: shop/Deployment/checkout (app)".

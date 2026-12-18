@@ -187,6 +187,7 @@ func (s *Slack) crash(rec *model.Record) (string, slackAttachment) {
 	if rec.Message != "" {
 		blocks = append(blocks, slackBlock{Type: "section", Text: mrkdwn(code(rec.Message, 1000))})
 	}
+	blocks = append(blocks, hintBlocks(rec)...)
 	switch {
 	case c.Logs != "":
 		blocks = append(blocks, slackBlock{Type: "section", Text: mrkdwn(codeBlock(c.Logs, s.cfg.LogLines))})
@@ -233,9 +234,21 @@ func (s *Slack) event(rec *model.Record) (string, slackAttachment) {
 	if len(fields) > 0 {
 		blocks = append(blocks, slackBlock{Type: "section", Fields: fields})
 	}
+	blocks = append(blocks, hintBlocks(rec)...)
 
 	fallback := fmt.Sprintf("%s on %s in %s: %s", escape(rec.Reason), escape(e.Object), escape(rec.Namespace), escapeHead(rec.Message, 200))
 	return fallback, slackAttachment{Color: color, Blocks: blocks}
+}
+
+// hintBlocks is the hint of a record, when it has one: what jeblog knows
+// about records like it, and the entry that drops them.
+func hintBlocks(rec *model.Record) []slackBlock {
+	if rec.Hint == nil {
+		return nil
+	}
+	text := fmt.Sprintf(":bulb: %s\nTo drop records like this one, add `- hints: [%s]` to `ignore`.",
+		escape(rec.Hint.Text), escape(rec.Hint.Name))
+	return []slackBlock{{Type: "section", Text: mrkdwn(text)}}
 }
 
 func (s *Slack) lifecycle(rec *model.Record) (string, slackAttachment) {

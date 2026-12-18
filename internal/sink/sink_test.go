@@ -629,3 +629,36 @@ func TestOpsgenieLifecycleNeverPages(t *testing.T) {
 		t.Errorf("priority of a crash = %q, want the configured P1", got)
 	}
 }
+
+func hintedRecord() *model.Record {
+	rec := eventRecord()
+	rec.Hint = &model.Hint{Name: "pod-waiting-for-node", Text: "A node is <on> its way."}
+	return rec
+}
+
+// Every sink says what the hint says and how to drop records like it.
+func TestSinksShowTheHint(t *testing.T) {
+	slack := NewSlack(config.Slack{Token: "xoxb-1", Channel: "#ops"}).message(hintedRecord())
+	last := slack.Attachments[0].Blocks[len(slack.Attachments[0].Blocks)-1].Text
+	if last == nil || !strings.Contains(last.Text, "A node is &lt;on&gt; its way.") ||
+		!strings.Contains(last.Text, "`- hints: [pod-waiting-for-node]`") {
+		t.Errorf("slack: the last block is %+v, want the hint", last)
+	}
+	plain := NewSlack(config.Slack{Token: "xoxb-1", Channel: "#ops"}).message(eventRecord())
+	if len(plain.Attachments[0].Blocks) != len(slack.Attachments[0].Blocks)-1 {
+		t.Error("slack: a record without a hint has a block for one")
+	}
+
+	const want = "Hint: A node is <on> its way. To drop records like this one, add an entry with hints: [pod-waiting-for-node] to ignore."
+	if desc := NewOpsgenie(config.Alerts{APIKey: "k"}).alert(hintedRecord()).Description; !strings.Contains(desc, want) {
+		t.Errorf("opsgenie: the description has no hint:\n%s", desc)
+	}
+	if desc := NewOpsgenie(config.Alerts{APIKey: "k"}).alert(eventRecord()).Description; strings.Contains(desc, "Hint") {
+		t.Errorf("opsgenie: a hint for a record that has none:\n%s", desc)
+	}
+
+	raw, err := json.Marshal(hintedRecord())
+	if err != nil || !strings.Contains(string(raw), `"hint":{"name":"pod-waiting-for-node","text":`) {
+		t.Errorf("stdout: the record is written without its hint: %s (%v)", raw, err)
+	}
+}

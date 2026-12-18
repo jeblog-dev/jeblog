@@ -1,17 +1,24 @@
 package watch
 
 import (
+	"context"
+	"errors"
+	"log/slog"
 	"maps"
+	"strings"
 	"testing"
 	"time"
 
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/jeblog-dev/jeblog/internal/config"
+	"github.com/jeblog-dev/jeblog/internal/model"
 	"github.com/jeblog-dev/jeblog/internal/route"
 )
 
@@ -251,5 +258,222 @@ func TestAutoscalerHasTheLabelsOfWhatItScales(t *testing.T) {
 	e.Changed(nil, about("autoscaling/v2", Autoscaler, "keda-hpa-checkout", "uid-hpa"))
 	if !route.Matches(config.Match{Labels: map[string]string{"team": "payments"}}, (*got)[0], time.UTC) {
 		t.Error("the event of the autoscaler does not match by the team of its deployment")
+	}
+}
+
+// fetching makes e complete its records as the pipeline would, with these
+// objects in the cluster and not in the caches. It returns what was asked
+// for and the completions, one per record, nil for a record that had none.
+func fetching(e *Events, objects ...metav1.Object) (*[]string, *[]func(context.Context, *model.Record)) {
+	var asked []string
+	var completions []func(context.Context, *model.Record)
+	submit := e.Submit
+	e.Submit = func(rec *model.Record, enrich func(context.Context, *model.Record)) {
+		completions = append(completions, nil)
+		submit(rec, enrich)
+	}
+	e.SubmitIncomplete = func(rec *model.Record, complete func(context.Context, *model.Record)) {
+		completions = append(completions, complete)
+		submit(rec, nil)
+	}
+	e.FetchObject = func(_ context.Context, kind, namespace, name string) (metav1.Object, error) {
+		asked = append(asked, kind+"/"+namespace+"/"+name)
+		for _, o := range objects {
+			if o.GetNamespace() == namespace && o.GetName() == name {
+				return o, nil
+			}
+		}
+		return nil, errors.New("not found")
+	}
+	return &asked, &completions
+}
+
+// The first event about a new Job or ReplicaSet gets here before the object
+// does. Its record is completed before it is matched, like that of a pod.
+func TestEventAboutAnObjectTheCachesDoNotHaveYet(t *testing.T) {
+	quiet := config.Match{Labels: map[string]string{"team": "quiet"}}
+	job := object("batch/v1", "Job", "report-1", "uid-job", map[string]string{"team": "quiet"})
+
+	e, got := newEvents(t, []string{"Warning"})
+	e.Objects = known(t)
+	asked, completions := fetching(e, job)
+	e.Changed(nil, about("batch/v1", "Job", "report-1", "uid-job"))
+
+	if len(*got) != 1 || (*completions)[0] == nil {
+		t.Fatalf("submitted %d records, want one with something to complete", len(*got))
+	}
+	rec := (*got)[0]
+	if len(*asked) != 0 || rec.Labels != nil || rec.Workload != "Job/report-1" {
+		t.Errorf("before it is completed: asked for %v, record %+v", *asked, rec)
+	}
+	(*completions)[0](context.Background(), rec)
+	if len(*asked) != 1 || (*asked)[0] != "Job/shop/report-1" {
+		t.Errorf("asked for %v, want the job once", *asked)
+	}
+	if !route.Matches(quiet, rec, time.UTC) || rec.Annotations["example.com/team"] != "payments" {
+		t.Errorf("after it is completed: %+v, want the labels and annotations of the job", rec)
+	}
+
+	// The cache has caught up by the time the record is worked on: nothing
+	// is asked for.
+	e.Changed(nil, about("batch/v1", "Job", "report-2", "uid-2"))
+	if err := e.Objects["Job"].Add(object("batch/v1", "Job", "report-2", "uid-2", map[string]string{"team": "quiet"})); err != nil {
+		t.Fatal(err)
+	}
+	(*completions)[1](context.Background(), (*got)[1])
+	if len(*asked) != 1 || !route.Matches(quiet, (*got)[1], time.UTC) {
+		t.Errorf("asked for %v, record %+v; want the labels from the cache", *asked, (*got)[1])
+	}
+
+	// An object that is in the cache when its event is read needs nothing.
+	e.Changed(nil, about("batch/v1", "Job", "report-2", "uid-2"))
+	if (*completions)[2] != nil || !route.Matches(quiet, (*got)[2], time.UTC) {
+		t.Errorf("an event about a cached object: completion %v, record %+v", (*completions)[2] != nil, (*got)[2])
+	}
+}
+
+func TestEventAboutAnObjectThatIsNotThere(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cluster metav1.Object
+		ev      *corev1.Event
+		asks    int
+	}{
+		"gone":                {nil, about("batch/v1", "Job", "report-1", "uid-job"), 1},
+		"another of the name": {object("batch/v1", "Job", "report-1", "uid-other", map[string]string{"team": "quiet"}), about("batch/v1", "Job", "report-1", "uid-job"), 1},
+	} {
+		e, got := newEvents(t, []string{"Warning"})
+		e.Objects = known(t)
+		var objects []metav1.Object
+		if tc.cluster != nil {
+			objects = append(objects, tc.cluster)
+		}
+		asked, completions := fetching(e, objects...)
+		e.Changed(nil, tc.ev)
+		if (*completions)[0] == nil {
+			t.Fatalf("%s: nothing to complete", name)
+		}
+		(*completions)[0](context.Background(), (*got)[0])
+		if rec := (*got)[0]; len(*asked) != tc.asks || rec.Labels != nil || rec.Annotations != nil {
+			t.Errorf("%s: asked for %v, record %+v; want it without labels", name, *asked, rec)
+		}
+	}
+
+	// Kinds that are not looked up are not asked for either.
+	e, got := newEvents(t, []string{"Warning"})
+	e.Objects = known(t)
+	asked, completions := fetching(e)
+	e.Changed(nil, about("argoproj.io/v1alpha1", "Rollout", "checkout", "uid-r"))
+	e.Changed(nil, about("example.com/v1", "Job", "checkout", "uid-j"))
+	e.Objects = Objects{}
+	e.Changed(nil, about("batch/v1", "Job", "report-1", "uid-job"))
+	if len(*got) != 3 || (*completions)[0] != nil || (*completions)[1] != nil || (*completions)[2] != nil || len(*asked) != 0 {
+		t.Errorf("events about kinds that are not looked up: %d records, asked for %v", len(*got), *asked)
+	}
+}
+
+// A new workload and its autoscaler: the autoscaler is in the cache, what
+// it scales is not yet.
+func TestAutoscalerWhoseTargetTheCachesDoNotHaveYet(t *testing.T) {
+	deployment := object("apps/v1", "Deployment", "checkout", "uid-d", map[string]string{"team": "payments", "tier": "web"})
+	e, got := newEvents(t, []string{"Warning"})
+	e.Objects = known(t)
+	if err := e.Objects[Autoscaler].Add(scaler("apps/v1", "Deployment", "checkout", map[string]string{"tier": "scaling"})); err != nil {
+		t.Fatal(err)
+	}
+	asked, completions := fetching(e, deployment)
+	e.Changed(nil, about("autoscaling/v2", Autoscaler, "keda-hpa-checkout", "uid-hpa"))
+	if (*completions)[0] == nil {
+		t.Fatal("nothing to complete, though what the autoscaler scales is not in the caches")
+	}
+	rec := (*got)[0]
+	(*completions)[0](context.Background(), rec)
+	if len(*asked) != 1 || (*asked)[0] != "Deployment/shop/checkout" {
+		t.Errorf("asked for %v, want the deployment once", *asked)
+	}
+	if rec.Labels["team"] != "payments" || rec.Labels["tier"] != "scaling" {
+		t.Errorf("labels %v, want those of the deployment under those of the autoscaler", rec.Labels)
+	}
+}
+
+// An event that leaves out the namespace of what it is about is about
+// something in its own namespace, and is looked up there.
+func TestEventThatDoesNotSayTheNamespaceOfItsObject(t *testing.T) {
+	d := object("apps/v1", "Deployment", "checkout", "uid-1", map[string]string{"team": "payments"})
+	d.Namespace = "default"
+	e, got := newEvents(t, []string{"Warning"})
+	e.Objects = known(t, d)
+	ev := about("apps/v1", "Deployment", "checkout", "uid-1")
+	ev.Namespace, ev.InvolvedObject.Namespace = "default", ""
+	e.Changed(nil, ev)
+	if rec := (*got)[0]; rec.Namespace != "default" || rec.Labels["team"] != "payments" {
+		t.Errorf("record %+v, want it in default with the labels of the deployment", rec)
+	}
+}
+
+// A pod or an object that cannot be read, for want of the permission for
+// one, is said once for its kind, and one that is gone is not said at all.
+func TestWhatCannotBeReadIsSaidOnce(t *testing.T) {
+	var logged strings.Builder
+	e, got := newEvents(t, []string{"Warning"})
+	e.Logger = slog.New(slog.NewTextHandler(&logged, nil))
+	e.Objects = known(t)
+	_, completions := fetching(e)
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Group: "batch", Resource: "jobs"}, "report", errors.New("no"))
+	gone := apierrors.NewNotFound(schema.GroupResource{Group: "batch", Resource: "jobs"}, "report")
+	failure := error(gone)
+	e.FetchObject = func(context.Context, string, string, string) (metav1.Object, error) { return nil, failure }
+
+	for i, name := range []string{"report-1", "report-2", "report-3"} {
+		if i > 0 {
+			failure = forbidden
+		}
+		e.Changed(nil, about("batch/v1", "Job", name, "uid-"+name))
+		(*completions)[i](context.Background(), (*got)[i])
+		if i == 0 && logged.Len() != 0 {
+			t.Fatalf("a job that is gone was taken for one that cannot be read:\n%s", logged.String())
+		}
+	}
+	if n := strings.Count(logged.String(), "could not read what an event is about"); n != 1 ||
+		!strings.Contains(logged.String(), "kind=Job") || !strings.Contains(logged.String(), "forbidden") {
+		t.Errorf("said %d times that jobs cannot be read, want once, with the reason:\n%s", n, logged.String())
+	}
+
+	// The same for a pod, which is asked for another way.
+	logged.Reset()
+	e.Fetch = func(context.Context, string, string) (*corev1.Pod, error) {
+		return nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "checkout", errors.New("no"))
+	}
+	for i, name := range []string{"checkout-1", "checkout-2"} {
+		e.Changed(nil, about("v1", "Pod", name, "uid-"+name))
+		(*completions)[3+i](context.Background(), (*got)[3+i])
+	}
+	if n := strings.Count(logged.String(), "could not read what an event is about"); n != 1 || !strings.Contains(logged.String(), "kind=Pod") {
+		t.Errorf("said %d times that pods cannot be read, want once:\n%s", n, logged.String())
+	}
+}
+
+// An autoscaler whose target is not there, as with FailedGetScale, is read
+// from the cache when its event comes. By the time the record is completed
+// the autoscaler may be gone as well; the record keeps what it had.
+func TestCompletionKeepsWhatTheRecordHad(t *testing.T) {
+	e, got := newEvents(t, []string{"Warning"})
+	e.Objects = known(t)
+	hpa := scaler("apps/v1", "Deployment", "checkout", map[string]string{"team": "payments"})
+	if err := e.Objects[Autoscaler].Add(hpa); err != nil {
+		t.Fatal(err)
+	}
+	_, completions := fetching(e)
+	e.Changed(nil, about("autoscaling/v2", Autoscaler, "keda-hpa-checkout", "uid-hpa"))
+	rec := (*got)[0]
+	if rec.Labels["team"] != "payments" || (*completions)[0] == nil {
+		t.Fatalf("labels %v, completed later: %v; want the labels of the autoscaler and the record completed later",
+			rec.Labels, (*completions)[0] != nil)
+	}
+	if err := e.Objects[Autoscaler].Delete(hpa); err != nil {
+		t.Fatal(err)
+	}
+	(*completions)[0](context.Background(), rec)
+	if rec.Labels["team"] != "payments" || rec.Annotations["example.com/made-by"] != "keda" {
+		t.Errorf("the record lost what it had of its autoscaler: %v, %v", rec.Labels, rec.Annotations)
 	}
 }

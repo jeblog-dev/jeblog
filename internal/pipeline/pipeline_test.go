@@ -768,3 +768,351 @@ func TestRecordsWithSomethingToFetchGoFirst(t *testing.T) {
 		t.Errorf("delivery order %v, want the crash right after the record in flight", order)
 	}
 }
+
+// settlements counts, by record, how often the pipeline said it was settled.
+type settlements struct {
+	mu sync.Mutex
+	n  map[*model.Record]int
+}
+
+func (s *settlements) note(rec *model.Record) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.n == nil {
+		s.n = map[*model.Record]int{}
+	}
+	s.n[rec]++
+}
+
+func (s *settlements) of(rec *model.Record) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.n[rec]
+}
+
+// A record is settled once it is dropped, or there is a claim on it, or
+// this replica is finished with it: from then on losing the replica does
+// not lose the record. Whoever submitted it is told so, once.
+func TestRecordsAreSettledOnce(t *testing.T) {
+	never := func(t *testing.T, s *settlements, rec *model.Record, d time.Duration) {
+		t.Helper()
+		for deadline := time.Now().Add(d); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+			if s.of(rec) != 0 {
+				t.Fatalf("record %s was settled", rec.ID)
+			}
+		}
+	}
+	once := func(t *testing.T, s *settlements, recs ...*model.Record) {
+		t.Helper()
+		for _, rec := range recs {
+			eventually(t, "record "+rec.ID+" to be settled", func() bool { return s.of(rec) > 0 })
+		}
+		time.Sleep(60 * time.Millisecond)
+		for _, rec := range recs {
+			if n := s.of(rec); n != 1 {
+				t.Errorf("record %s was settled %d times, want once", rec.ID, n)
+			}
+		}
+	}
+	settling := func(s *settlements) func(*Options) {
+		return func(o *Options) { o.OnSettled = s.note }
+	}
+
+	t.Run("delivered", func(t *testing.T) {
+		var s settlements
+		out := &recorder{}
+		h := startWith(t, replica{newStore(), "a"}, routesAll("out"), map[string]sink.Sink{"out": out}, time.Minute, settling(&s))
+		first, again := crash("crash-1"), crash("crash-1")
+		h.submit(first)
+		h.submit(again)
+		eventually(t, "the delivery", func() bool { return out.count() == 1 })
+		once(t, &s, first, again)
+	})
+
+	t.Run("ignored and unrouted", func(t *testing.T) {
+		var s settlements
+		st := newStore()
+		routes := []config.Route{{Name: "crashes", Match: config.Match{Kinds: []string{"crash"}}, Sinks: []string{"out"}}}
+		m := metrics.New("test", nil)
+		p := New(Options{
+			Router:  route.New(&config.Config{Routes: routes, Ignore: []config.Match{{Namespaces: []string{"quiet"}}}}),
+			Claimer: replica{st, "a"}, Sinks: map[string]sink.Sink{"out": &recorder{}}, Metrics: m,
+			ClaimTTL: time.Minute, Retention: time.Hour, DrainTimeout: time.Second,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), OnSettled: s.note,
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); p.Run(ctx) }()
+		defer func() { cancel(); <-done }()
+
+		ignored := crash("crash-1")
+		ignored.Namespace = "quiet"
+		unrouted := &model.Record{ID: "event-1", Kind: model.KindEvent, Namespace: "shop", Event: &model.Event{Type: "Warning"}}
+		p.Submit(ctx, ignored, nil)
+		p.Submit(ctx, unrouted, nil)
+		once(t, &s, ignored, unrouted)
+		if len(st.claims) != 0 {
+			t.Errorf("%d claims were made for records nobody wants", len(st.claims))
+		}
+	})
+
+	t.Run("another replica has it", func(t *testing.T) {
+		var s settlements
+		st := newStore()
+		other := replica{st, "b"}
+		if _, _, err := other.Acquire(context.Background(), "record/crash-held", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := other.Acquire(context.Background(), "record/crash-done", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if err := other.Complete(context.Background(), "record/crash-done", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		out := &recorder{}
+		h := startWith(t, replica{st, "a"}, routesAll("out"), map[string]sink.Sink{"out": out}, time.Minute, settling(&s))
+		held, done := crash("crash-held"), crash("crash-done")
+		h.submit(held)
+		h.submit(done)
+		once(t, &s, held, done)
+		if out.count() != 0 {
+			t.Errorf("%d records were delivered, want none", out.count())
+		}
+	})
+
+	t.Run("claimed, and waiting for its sink", func(t *testing.T) {
+		var s settlements
+		out := &recorder{fail: func(int) error { return errors.New("503 from the sink") }}
+		h := startWith(t, replica{newStore(), "a"}, routesAll("out"), map[string]sink.Sink{"out": out}, time.Minute,
+			func(o *Options) {
+				o.OnSettled = s.note
+				o.RetryWait = func(int) time.Duration { return time.Hour }
+			})
+		rec := crash("crash-1")
+		h.submit(rec)
+		once(t, &s, rec)
+	})
+
+	t.Run("without a claim, only when it is finished", func(t *testing.T) {
+		var s settlements
+		st := newStore()
+		st.fail = errors.New("api server is down")
+		out := &recorder{block: make(chan struct{})}
+		h := startWith(t, replica{st, "a"}, routesAll("out"), map[string]sink.Sink{"out": out}, time.Minute, settling(&s))
+		rec := crash("crash-1")
+		h.submit(rec)
+		never(t, &s, rec, 80*time.Millisecond)
+		close(out.block)
+		eventually(t, "the delivery", func() bool { return out.count() == 1 })
+		once(t, &s, rec)
+	})
+
+	t.Run("without a claim, waiting for its sink", func(t *testing.T) {
+		var s settlements
+		st := newStore()
+		st.fail = errors.New("api server is down")
+		out := &recorder{fail: func(int) error { return errors.New("503 from the sink") }}
+		h := startWith(t, replica{st, "a"}, routesAll("out"), map[string]sink.Sink{"out": out}, time.Minute,
+			func(o *Options) {
+				o.OnSettled = s.note
+				o.RetryFor = 150 * time.Millisecond
+			})
+		rec := crash("crash-1")
+		h.submit(rec)
+		never(t, &s, rec, 80*time.Millisecond)
+		// Given up in the end, which finishes it too.
+		once(t, &s, rec)
+	})
+
+	t.Run("without a claim at first, with one once it can be had", func(t *testing.T) {
+		var s settlements
+		st := newStore()
+		st.fail = errors.New("api server is down")
+		var down atomic.Bool
+		down.Store(true)
+		out := &recorder{fail: func(int) error {
+			if down.Load() {
+				return errors.New("503 from the sink")
+			}
+			return nil
+		}}
+		h := startWith(t, replica{st, "a"}, routesAll("out"), map[string]sink.Sink{"out": out}, time.Minute,
+			func(o *Options) { o.OnSettled = s.note })
+		rec := crash("crash-1")
+		h.submit(rec)
+		never(t, &s, rec, 80*time.Millisecond)
+		// The API server is back: at the next round the record is claimed,
+		// and the other replicas know of it, though its sink is still down.
+		st.mu.Lock()
+		st.fail = nil
+		st.mu.Unlock()
+		once(t, &s, rec)
+		if c, ok := st.claim("record/crash-1"); !ok || c.done || c.holder != "a" {
+			t.Fatalf("claim %+v, there: %v; want the record claimed by its replica and not done", c, ok)
+		}
+		down.Store(false)
+		eventually(t, "the delivery", func() bool { return out.count() == 1 })
+		eventually(t, "the claim to be done", func() bool { c, _ := st.claim("record/crash-1"); return c.done })
+	})
+
+	t.Run("without a claim at first, delivered by another replica since", func(t *testing.T) {
+		var s settlements
+		st := newStore()
+		st.fail = errors.New("api server is down")
+		out := &recorder{fail: func(int) error { return errors.New("503 from the sink") }}
+		h := startWith(t, replica{st, "a"}, routesAll("out"), map[string]sink.Sink{"out": out}, time.Minute,
+			func(o *Options) { o.OnSettled = s.note })
+		rec := crash("crash-1")
+		h.submit(rec)
+		never(t, &s, rec, 80*time.Millisecond)
+		other := replica{st, "b"}
+		st.mu.Lock()
+		st.fail = nil
+		st.mu.Unlock()
+		if _, _, err := other.Acquire(context.Background(), "record/crash-1", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if err := other.Complete(context.Background(), "record/crash-1", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		once(t, &s, rec)
+		// Nothing is tried any more.
+		out.mu.Lock()
+		calls := out.calls
+		out.mu.Unlock()
+		time.Sleep(100 * time.Millisecond)
+		out.mu.Lock()
+		defer out.mu.Unlock()
+		if out.calls != calls {
+			t.Errorf("the sink was tried %d more times for a record that another replica has delivered", out.calls-calls)
+		}
+	})
+
+	t.Run("stopped while asking for the claim", func(t *testing.T) {
+		var s settlements
+		c := hanging{entered: make(chan struct{}, 1)}
+		h := startWith(t, c, routesAll("out"), map[string]sink.Sink{"out": &recorder{}}, time.Minute,
+			func(o *Options) {
+				o.OnSettled = s.note
+				o.DrainTimeout = 50 * time.Millisecond
+			})
+		rec := crash("crash-1")
+		h.submit(rec)
+		select {
+		case <-c.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the claim was never asked for")
+		}
+		h.stop()
+		if n := s.of(rec); n != 0 {
+			t.Errorf("a record without a claim, dropped at shutdown, was settled %d times", n)
+		}
+	})
+
+	t.Run("stopped while it was being completed", func(t *testing.T) {
+		var s settlements
+		out := &recorder{}
+		// Only a record that has its labels has a route.
+		routes := []config.Route{{Name: "payments", Match: config.Match{Labels: map[string]string{"team": "payments"}}, Sinks: []string{"out"}}}
+		h := startWith(t, replica{newStore(), "a"}, routes, map[string]sink.Sink{"out": out}, time.Minute,
+			func(o *Options) {
+				o.OnSettled = s.note
+				o.DrainTimeout = 50 * time.Millisecond
+			})
+		entered := make(chan struct{})
+		rec := &model.Record{ID: "event-1", Kind: model.KindEvent, Namespace: "shop", Event: &model.Event{Type: "Warning"}}
+		h.pipe.SubmitIncomplete(h.ctx, rec, func(ctx context.Context, rec *model.Record) {
+			close(entered)
+			// What it asks for does not come before the replica is stopped.
+			<-ctx.Done()
+		})
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the record was never completed")
+		}
+		h.stop()
+		if n := s.of(rec); n != 0 {
+			t.Errorf("a record that was judged without what it lacked, at shutdown, was settled %d times", n)
+		}
+	})
+
+	t.Run("stopped before the queue took it", func(t *testing.T) {
+		var s settlements
+		p := New(Options{
+			Router:  route.New(&config.Config{Routes: routesAll("out")}),
+			Claimer: replica{newStore(), "a"}, Sinks: map[string]sink.Sink{"out": &recorder{}}, Metrics: metrics.New("test", nil),
+			ClaimTTL: time.Minute, Retention: time.Hour, DrainTimeout: time.Second,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), OnSettled: s.note,
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		for i := range cap(p.queue) {
+			p.Submit(ctx, crash(fmt.Sprintf("crash-%d", i)), nil)
+		}
+		cancel()
+		rec := crash("late")
+		p.Submit(ctx, rec, nil)
+		if n := s.of(rec); n != 0 {
+			t.Errorf("a record that the queue did not take was settled %d times", n)
+		}
+	})
+
+	t.Run("stopped with it in the queue, and looked at after the time to drain", func(t *testing.T) {
+		var s settlements
+		out := &recorder{block: make(chan struct{})}
+		h := startWith(t, replica{newStore(), "a"}, routesAll("out"), map[string]sink.Sink{"out": out}, time.Minute,
+			func(o *Options) {
+				o.OnSettled = s.note
+				o.Workers = 1
+				o.DrainTimeout = 30 * time.Millisecond
+			})
+		busy, queued := crash("crash-1"), crash("crash-2")
+		h.submit(busy)
+		h.submit(queued)
+		once(t, &s, busy)
+		// The worker comes free only when its time is up, and then takes
+		// the record that waited.
+		h.stop()
+		if n := s.of(queued); n != 0 {
+			t.Errorf("a record that was looked at after the time to drain was settled %d times", n)
+		}
+	})
+
+	t.Run("waiting in the queue", func(t *testing.T) {
+		var s settlements
+		out := &recorder{block: make(chan struct{})}
+		h := startWith(t, replica{newStore(), "a"}, routesAll("out"), map[string]sink.Sink{"out": out}, time.Minute,
+			func(o *Options) {
+				o.OnSettled = s.note
+				o.Workers = 1
+				o.DrainTimeout = 50 * time.Millisecond
+			})
+		busy, queued := crash("crash-1"), crash("crash-2")
+		h.submit(busy)
+		h.submit(queued)
+		once(t, &s, busy)
+		never(t, &s, queued, 80*time.Millisecond)
+		// Nor when the replica stops over it.
+		h.stop()
+		if n := s.of(queued); n != 0 {
+			t.Errorf("a record that was never looked at was settled %d times", n)
+		}
+	})
+}
+
+// hanging is an API server that does not answer until the caller gives up.
+type hanging struct{ entered chan struct{} }
+
+func (h hanging) Acquire(ctx context.Context, _ string, _ time.Duration) (claim.State, time.Duration, error) {
+	select {
+	case h.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return 0, 0, ctx.Err()
+}
+func (hanging) Renew(context.Context, string, time.Duration) error    { return nil }
+func (hanging) Complete(context.Context, string, time.Duration) error { return nil }
+func (hanging) Throttle(context.Context, string, string, time.Duration) (bool, error) {
+	return true, nil
+}

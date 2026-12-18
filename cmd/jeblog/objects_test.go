@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"reflect"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/jeblog-dev/jeblog/internal/config"
 	"github.com/jeblog-dev/jeblog/internal/model"
@@ -362,5 +365,159 @@ sinks:
 		if _, ok := asked.Load(name); !ok {
 			t.Errorf("the cluster was not asked for the pod %s", name)
 		}
+	}
+}
+
+// makes an object of a kind that is read as metadata exist in the cluster.
+type fakeCreator interface {
+	CreateFake(obj *metav1.PartialObjectMetadata, opts metav1.CreateOptions, subresources ...string) (*metav1.PartialObjectMetadata, error)
+}
+
+func create(t *testing.T, client *cluster, kind watch.ObjectKind, obj *metav1.PartialObjectMetadata) {
+	t.Helper()
+	if _, err := client.objects.Resource(kind.Resource).Namespace(obj.Namespace).(fakeCreator).CreateFake(obj, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func kindOf(t *testing.T, name string) watch.ObjectKind {
+	t.Helper()
+	for _, k := range watch.ObjectKinds {
+		if k.Kind == name {
+			return k
+		}
+	}
+	t.Fatalf("no kind %s is looked up", name)
+	return watch.ObjectKind{}
+}
+
+// The first event about a new object and the object come on two watches,
+// and the event can be first. It is still judged by the labels of its
+// object.
+func TestEventThatOvertakesItsObject(t *testing.T) {
+	ctx := context.Background()
+	client := newCluster()
+	out := &syncBuffer{}
+	logged, stop := replica(t, objectsConfig(t), client, out)
+	awaitLog(t, logged, "watching")
+
+	const n = 300
+	replicaSets := kindOf(t, "ReplicaSet")
+	for i := range n {
+		name := fmt.Sprintf("checkout-%d", i)
+		create(t, client, replicaSets, labelled("apps/v1", "ReplicaSet", name, "quiet"))
+		if _, err := client.CoreV1().Events("shop").Create(ctx, warning("apps/v1", "ReplicaSet", name), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// One that is not quiet, to see that the others were worked off.
+	if _, err := client.CoreV1().Events("shop").Create(ctx, warning("apps/v1", "ReplicaSet", "loud"), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	awaitRecords(t, out, 1)
+	stop()
+	recs := out.records(t)
+	if len(recs) != 1 || recs[0].Workload != "ReplicaSet/loud" {
+		t.Errorf("%d records were delivered, want only the one about the replica set that is not quiet; of %d events about "+
+			"replica sets labelled team=quiet some were judged without their labels", len(recs), n)
+	}
+}
+
+// The caches hold every kind that is looked up, under the name the API
+// knows it by, and without what is of no use in them.
+func TestObjectCachesHoldEveryKindSlim(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	managed := []metav1.ManagedFieldsEntry{{Manager: "kubectl", Operation: metav1.ManagedFieldsOperationApply}}
+	// Written out once more: the fakes take any name for a resource, the
+	// API server only these.
+	resources := map[string]string{
+		"Deployment": "apps/v1 deployments", "ReplicaSet": "apps/v1 replicasets", "StatefulSet": "apps/v1 statefulsets",
+		"DaemonSet": "apps/v1 daemonsets", "Job": "batch/v1 jobs", "CronJob": "batch/v1 cronjobs",
+		"HorizontalPodAutoscaler": "autoscaling/v2 horizontalpodautoscalers",
+	}
+	if len(resources) != len(watch.ObjectKinds) {
+		t.Errorf("%d kinds are looked up, %d are known here", len(watch.ObjectKinds), len(resources))
+	}
+	for _, kind := range watch.ObjectKinds {
+		if got := kind.Resource.GroupVersion().String() + " " + kind.Resource.Resource; got != resources[kind.Kind] {
+			t.Errorf("%s is read as %q, want %q", kind.Kind, got, resources[kind.Kind])
+		}
+		client := newCluster()
+		meta := metav1.ObjectMeta{Namespace: "shop", Name: "checkout", UID: "uid-1", Labels: map[string]string{"team": "payments"},
+			Annotations:   map[string]string{lastApplied: `{"a":"long story"}`, "example.com/team": "payments"},
+			ManagedFields: managed}
+		if kind.Kind == watch.Autoscaler {
+			min := int32(2)
+			hpa := &autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: meta, Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+				ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "checkout"},
+				MinReplicas:    &min, MaxReplicas: 9}}
+			if _, err := client.AutoscalingV2().HorizontalPodAutoscalers("shop").Create(context.Background(), hpa, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			create(t, client, kind, &metav1.PartialObjectMetadata{
+				TypeMeta:   metav1.TypeMeta{APIVersion: kind.Resource.GroupVersion().String(), Kind: kind.Kind},
+				ObjectMeta: meta})
+		}
+
+		c, err := newObjectCache(log, client, kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go c.informer.RunWithContext(ctx)
+		if !cache.WaitForCacheSync(ctx.Done(), c.informer.HasSynced) {
+			t.Fatalf("%s: the cache did not fill", kind.Kind)
+		}
+		item, ok, _ := c.informer.GetStore().GetByKey("shop/checkout")
+		cancel()
+		if !ok {
+			t.Errorf("%s: the object is not in the cache; is %q what the API calls the kind?", kind.Kind, kind.Resource.Resource)
+			continue
+		}
+		obj := item.(metav1.Object)
+		if obj.GetLabels()["team"] != "payments" || obj.GetAnnotations()["example.com/team"] != "payments" || obj.GetUID() != "uid-1" {
+			t.Errorf("%s: cached as %+v, want its labels, annotations and UID", kind.Kind, obj)
+		}
+		if obj.GetManagedFields() != nil || obj.GetAnnotations()[lastApplied] != "" {
+			t.Errorf("%s: cached with its managed fields or the last applied configuration", kind.Kind)
+		}
+		if hpa, ok := obj.(*autoscalingv2.HorizontalPodAutoscaler); ok &&
+			(hpa.Spec.ScaleTargetRef.Name != "checkout" || hpa.Spec.MinReplicas != nil || hpa.Spec.MaxReplicas != 0) {
+			t.Errorf("the autoscaler is cached with the spec %+v, want only what it scales", hpa.Spec)
+		}
+
+		// And one that the cache does not have is read from the cluster.
+		if got, err := c.fetch(context.Background(), client, "shop", "checkout"); err != nil || got == nil || got.GetLabels()["team"] != "payments" {
+			t.Errorf("%s: fetched %v, %v; want the object", kind.Kind, got, err)
+		}
+		if got, err := c.fetch(context.Background(), client, "shop", "gone"); err == nil || got != nil {
+			t.Errorf("%s: fetched %v, %v for an object that is not there", kind.Kind, got, err)
+		}
+	}
+}
+
+// Events are not read before the caches of what they are about have
+// filled: an event that is there at the start is judged by the labels of
+// its object, however long the object takes to be listed.
+func TestStartReadsObjectsBeforeEvents(t *testing.T) {
+	client := newCluster(labelled("apps/v1", "Deployment", "search", "quiet"))
+	client.objects.PrependReactor("list", "deployments", func(clienttesting.Action) (bool, runtime.Object, error) {
+		time.Sleep(700 * time.Millisecond)
+		return false, nil, nil
+	})
+	for _, name := range []string{"search", "checkout"} {
+		if _, err := client.CoreV1().Events("shop").Create(context.Background(), warning("apps/v1", "Deployment", name), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := &syncBuffer{}
+	_, stop := replica(t, objectsConfig(t), client, out)
+	awaitRecords(t, out, 1)
+	stop()
+	recs := out.records(t)
+	if len(recs) != 1 || recs[0].Workload != "Deployment/checkout" {
+		t.Errorf("delivered %+v, want only the event about the deployment that is not quiet", recs)
 	}
 }

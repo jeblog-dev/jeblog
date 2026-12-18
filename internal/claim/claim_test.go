@@ -177,7 +177,7 @@ func TestSweep(t *testing.T) {
 	}
 
 	clk.Advance(10 * time.Minute)
-	n, err := a.Sweep(ctx, time.Minute)
+	n, err := a.Sweep(ctx, time.Minute, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,10 +274,72 @@ func TestInstallationsDoNotShareLeases(t *testing.T) {
 
 	// Each sweeps only what is its own.
 	clk.Advance(3 * time.Hour)
-	if n, err := one.Sweep(ctx, time.Minute); err != nil || n != 2 {
+	if n, err := one.Sweep(ctx, time.Minute, time.Minute); err != nil || n != 2 {
 		t.Fatalf("Sweep = %d, %v; want its own 2 leases", n, err)
 	}
 	if list, _ := leases.List(ctx, metav1.ListOptions{}); len(list.Items) != 2 {
 		t.Errorf("%d leases left, want the 2 of the other installation", len(list.Items))
+	}
+}
+
+// A claim that ran out without being done is all that is left of a record
+// somebody set out to deliver: it tells a replica that starts, and stays
+// for it longer than the other leases do.
+func TestUnfinishedClaimsAreFoundAndKept(t *testing.T) {
+	client, clk, replica := setup(t)
+	a := replica("a")
+	ctx := context.Background()
+
+	mustAcquire(t, a, "record/held", 30*time.Second, Acquired)
+	mustAcquire(t, a, "record/delivered", 30*time.Second, Acquired)
+	if err := a.Complete(ctx, "record/delivered", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := a.Throttle(ctx, "throttle/route/group", "owner", time.Minute); err != nil || !ok {
+		t.Fatalf("Throttle = %v, %v", ok, err)
+	}
+	other := NewLeases(client.CoordinationV1().Leases("jeblog"), "other", "x")
+	other.now = clk.Now
+	mustAcquire(t, other, "record/held", 30*time.Second, Acquired)
+
+	names := func() map[string]bool {
+		t.Helper()
+		got, err := replica("b").Unfinished(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := names(); len(got) != 1 || !got[Name("jeblog", "record/held")] {
+		t.Fatalf("Unfinished = %v, want the claim that is held and not done, of this installation", got)
+	}
+
+	// Its replica is gone. The others go after a minute; this one stays.
+	clk.Advance(10 * time.Minute)
+	if n, err := a.Sweep(ctx, time.Minute, 15*time.Minute); err != nil || n != 2 {
+		t.Fatalf("Sweep = %d, %v; want the delivered claim and the throttle removed", n, err)
+	}
+	if got := names(); !got[Name("jeblog", "record/held")] {
+		t.Fatalf("Unfinished = %v after the sweep, want the claim that ran out still there", got)
+	}
+	// A replica that finds it takes the record over.
+	mustAcquire(t, replica("b"), "record/held", 30*time.Second, Acquired)
+
+	clk.Advance(16 * time.Minute)
+	if n, err := a.Sweep(ctx, time.Minute, 15*time.Minute); err != nil || n != 1 {
+		t.Fatalf("Sweep = %d, %v; want the claim removed in the end", n, err)
+	}
+	if got := names(); len(got) != 0 {
+		t.Fatalf("Unfinished = %v, want nothing", got)
+	}
+}
+
+func TestUnfinishedReportsAPIErrors(t *testing.T) {
+	client, _, replica := setup(t)
+	client.PrependReactor("list", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("the API server is away")
+	})
+	if got, err := replica("a").Unfinished(context.Background()); err == nil || got != nil {
+		t.Errorf("Unfinished = %v, %v; want the error", got, err)
 	}
 }

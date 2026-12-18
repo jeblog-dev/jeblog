@@ -173,8 +173,8 @@ routes:
 
 All the conditions of a `match` that are set must hold; a condition holds
 when any of its entries does. Entries of `namespaces`, `excludeNamespaces`,
-`workloads`, `pods`, `containers` and `reasons` are globs, where `*` matches
-anything except `/`. `kinds` and `eventTypes` take fixed values. None of
+`workloads`, `pods`, `containers`, `reasons` and `hints` are globs, where `*`
+matches anything except `/`. `kinds` and `eventTypes` take fixed values. None of
 these is case-sensitive; `labels` and `annotations` are matched exactly.
 `podYoungerThan` and `eventYoungerThan` are durations, `eventFewerThan` is a
 count and a duration; `hours` and `excludeHours` are described
@@ -190,14 +190,16 @@ count and a duration; `hours` and `excludeHours` are described
 | `containers` | `[app]` | The container name. |
 | `reasons` | `[OOMKilled]` | The termination reason of a crash, or the reason of an event. |
 | `messageContains` | `["pull QPS exceeded"]` | Records whose message has one of these in it, in any case. |
+| `messageMatches` | `['^Deleted job: jobs\.batch "[^"]+" not found$']` | Records whose message matches one of these regular expressions, in the [syntax of RE2](https://github.com/google/re2/wiki/Syntax). An expression is looked for anywhere in the message unless `^` and `$` anchor it, and minds the case unless it starts with `(?i)`. One that also matches a message with nothing in it is refused, as it would take every record without a message: a crash mostly has none. |
 | `eventTypes` | `[Warning]` | The type of an event. |
 | `labels` | `{tier: critical}` | Labels of the pod or, for an event about a workload or an autoscaler, of that object; an autoscaler has those of what it scales as well. Exact match. |
 | `annotations` | `{example.com/team: payments}` | Annotations of the same object, exact match. |
 | `podYoungerThan` | `5m` | Records about a pod that got to its node less than this long before. |
 | `eventYoungerThan` | `5m` | Events that first occurred less than this long before: those that have not been going on for long. |
-| `eventFewerThan` | `{count: 8, within: 5m}` | Events that have occurred fewer than this many times in this long: those that are not coming thick and fast. |
+| `eventFewerThan` | `{count: 12, within: 5m}` | Events that have occurred fewer than this many times in this long: those that are not coming thick and fast. |
 | `hours` | `["Mon-Fri 09:00-17:00"]` | Records from these parts of the week. |
 | `excludeHours` | `["Mon-Fri 09:00-17:00"]` | Records from any other time. |
+| `hints` | `[cronjob-*]` | Records that one of these [hints](#hints) is for: the noise jeblog knows by name. |
 
 The top-level `ignore` list takes the same conditions and drops every record
 that matches one of its entries.
@@ -268,10 +270,13 @@ its own way; like this their events still go where those of the workload
 go. Where the autoscaler and its target both have a label, the one of the
 autoscaler counts.
 
-An object that is gone when its event is read, such as a Job that was
-cleaned up, is reported without labels. So is everything else: an event
-about a node or about an object of another kind has neither labels nor
-annotations. Match those by namespace or by name.
+The first event about a new object, a Job that cannot make its pods for
+one, can reach jeblog before the object does. jeblog then asks the cluster
+for the object before it matches the record against anything. An object
+that is gone when its event is read, such as a Job that was cleaned up, is
+reported without labels. So is everything else: an event about a node or
+about an object of another kind has neither labels nor annotations. Match
+those by namespace or by name.
 
 #### By the time of day
 
@@ -321,6 +326,67 @@ The times are those of `timezone`, an IANA name such as `Europe/Warsaw`, and
 UTC when it is not set; daylight saving time is followed. What counts is when
 the crash or the event happened, not when it is delivered. Public holidays
 are not known to jeblog.
+
+#### Hints
+
+Much of what Kubernetes warns about is nothing to act on: a probe that fails
+while its pod starts, a node that leaves. jeblog knows the most common of it
+by name. A message about such a record ends with a hint, which says what is
+usually behind it and what to write to stop hearing of it:
+
+```
+Hint: Every kubelet says this once when it starts, before it has measured
+the disk. To drop records like this one, add an entry with hints:
+[kubelet-starting] to ignore.
+```
+
+Nothing is dropped because of a hint; that is for you to decide. The
+condition `hints` takes records by the hints that are for them, so one entry
+of `ignore` is rid of them:
+
+```yaml
+ignore:
+  # By name, or by a glob on the names.
+  - hints: [kubelet-starting, cronjob-*]
+```
+
+| Hint | The records it is for |
+| --- | --- |
+| `pod-starting` | `Unhealthy`, `FailedMount`, `NetworkNotReady` and `FailedCreatePodSandBox` about a pod that got to its node less than 5 minutes before. |
+| `pod-waiting-for-node` | `FailedScheduling` about a pod that was made less than 5 minutes before. Noise only where nodes are added on demand. |
+| `kubelet-starting` | `InvalidDiskCapacity`. |
+| `image-pulls-held-back` | `Failed` that says "pull QPS exceeded". |
+| `node-leaving` | `NodeShutdown`. |
+| `daemon-pod-failed` | `FailedDaemonPod`. Noise where nodes come and go; on a node that stays it tells of a pod that was evicted or not let in. |
+| `probe-failing-briefly` | `Unhealthy` that first occurred less than 5 minutes before. |
+| `autoscaler-without-metrics` | `FailedGetResourceMetric` and `FailedComputeMetricsReplicas` that occurred fewer than 12 times in 5 minutes. |
+| `cronjob-job-gone` | `FailedDelete` about a CronJob that says nothing but that the Job was not found. |
+| `cronjob-manual-job` | `UnexpectedJob` about a CronJob that first occurred less than an hour before. |
+| `karpenter-node-replaced` | `InstanceTerminating` and `TerminationGracePeriodExpiring`, as Karpenter says them. |
+| `karpenter-drain-waiting` | `FailedDraining` and `DeletingNodeFailed` that first occurred less than 15 minutes before. |
+
+A hint is for a record only while the record looks like noise. The failed
+probe of a pod that has been running for an hour has none, and an entry
+with `hints: [pod-starting]` does not drop it. The sections below say what
+is behind each of them and show the same conditions written out, to copy
+with other numbers.
+
+Like every condition, `hints` works in a route as well, to send what is
+probably noise somewhere quieter, and next to other conditions, for the
+hints of one namespace only. A record can have more than one hint: a
+message shows the first in the order of the table, and `hints` goes by any
+of them. `hints: ["*"]` takes whatever has a hint: also `daemon-pod-failed`,
+which is not always noise, and also what a later version of jeblog gets a
+hint for. Name the hints, and an update does not make jeblog quieter than
+it was.
+
+To keep the hints out of the messages, while matching by them goes on
+working:
+
+```yaml
+hints:
+  enabled: false
+```
 
 #### Nodes that come and go
 
@@ -377,21 +443,29 @@ ignore:
 
 A node that leaves: its pods are turned away, the pods of the DaemonSets are
 cleaned up, probes fail while pods shut down, and the autoscalers of the
-workloads have no metrics for the pods that replace them. The first kind
-never means anything. The others do when they go on, and `eventYoungerThan`
-and `eventFewerThan` take them only until then:
+workloads have no metrics for the pods that replace them. `NodeShutdown`
+never means anything. `FailedDaemonPod` is noise where nodes come and go
+all the time, but a DaemonSet says it of every pod of its own that failed,
+also of one that was evicted or not let in on a node that stays, so drop it
+only if something else tells you of that. The others mean something when
+they go on, and `eventYoungerThan` and `eventFewerThan` take them only
+until then:
 
 ```yaml
 ignore:
   - kinds: [event]
-    reasons: [NodeShutdown, FailedDaemonPod]
+    reasons: [NodeShutdown]
+  # Only where nodes come and go all the time, and something else tells of
+  # a pod that was evicted or not let in on a node that stays.
+  - kinds: [event]
+    reasons: [FailedDaemonPod]
   - kinds: [event]
     reasons: [Unhealthy]
     eventYoungerThan: 5m
   - kinds: [event]
     reasons: [FailedGetResourceMetric, FailedComputeMetricsReplicas]
     eventFewerThan:
-      count: 8
+      count: 12
       within: 5m
   # With Karpenter: what it says about a node it is replacing. A drain that
   # is still failing after a quarter of an hour is worth a look.
@@ -418,38 +492,42 @@ about the same object with the same reason are counted together, whatever
 their messages say: an autoscaler first says that it is unable to get the
 metrics and then that it did not receive any, and both count. An autoscaler
 tries every 15 seconds, so with the numbers above it is reported at its
-eighth failure in a row, after not quite two minutes; a gap of a few
-attempts is not.
+twelfth failure in a row, after not quite three minutes; a gap of a few
+attempts is not. Three minutes leave time for a pod that lands on a node
+without its image: it has to be scheduled, pulled, started, found ready and
+measured before the autoscaler hears of it. An autoscaler with two metrics,
+memory besides CPU, says so twice at every attempt and gets there in half
+the time; double `count` for it.
 
-Two minutes are enough for a pod that starts from an image its node already
-has. A pod that lands on a node without the image has to be scheduled,
-pulled, started, found ready and measured before the autoscaler hears of
-it, and that can take three minutes or more: with a `count` of 8 it is
-reported although it mends by itself.
+The events do not come at that pace for long. The components of Kubernetes
+hold their own events back: one gets 25 events of a type about one object
+through, whatever their reasons, and then one every five minutes, with the
+allowance growing back at that rate. An autoscaler without metrics spends
+two of them on every attempt, one for each of its reasons, and is cut off
+after three minutes. It goes on counting, though, and the next event that
+gets through says how often it happened in the meantime; jeblog counts
+those as well. So nothing is lost, but it comes late:
 
-A higher `count` helps less than it seems, because there is a limit to it,
-and it is not jeblog's. The components of Kubernetes hold their own events
-back: one gets 25 events of a type about one object through, whatever their
-reasons, and then one every five minutes, with the allowance growing back at
-that rate. An autoscaler without metrics spends two of them on every
-attempt, one for each of its reasons. So:
+- A `count` of up to 12 is reached at the pace of the autoscaler. A higher
+  one is reached when the next event gets through, five minutes into the
+  failure or later: nothing tells three minutes from five.
+- An autoscaler that used its allowance up on one failure is heard of only
+  every five minutes in the next one, for up to two hours. With the numbers
+  above that failure is reported after up to eight minutes, not three.
+- A failure that goes on is reported again every five minutes. Give the
+  route a `throttle` to hear of it less often.
 
-- `count` has to be reached within that first run. Twelve or thirteen
-  events of each reason are all there is: a `count` above that is never
-  reached, and the event is dropped for good.
-- The higher `count` is, the fuller the allowance has to be. An autoscaler
-  that used it up on a pod that started slowly can reach a `count` of 8
-  again after an hour and a quarter, and one of 12 after nearly two hours.
-  A real problem before that does not get enough events through, and is
-  not reported at all.
-- A problem that goes on is reported when it begins and not over and over.
+`within` can be up to an hour, for a failure that has to go on for longer
+or for a low `count` over a long time. A replica that has just started
+knows how often an event occurred before, and not when: it takes none of
+that for recent, and so may report a little late, and not what a replica
+that was watching would drop.
 
-So 8 errs on the side of a message too many, and 10 or 11 is as far as it
-is worth going where pods are slow to start. Where they take longer than
-three minutes, no `count` tells them from a failure. `within` can be up to an
-hour, for a low `count` over a long time. jeblog counts what it has seen: a
-replica that has just started works the past out from what the events say
-about themselves, and may report a little late.
+Not every event comes one by one. What the scheduler and some others say
+is written when it first happens, when it happens again, and from then on
+only every half hour, with the count of what happened in between. A
+`count` of more than 2 is reached late for those, so `eventFewerThan` is
+of little use for `FailedScheduling`; `podYoungerThan` serves there.
 
 What is left after that is not passing. An event that has been counted
 thirty times is a condition, not a blip: an autoscaler that keeps saying it
@@ -472,28 +550,33 @@ any cluster that has CronJobs.
 `FailedDelete`, with the message `Deleted job: jobs.batch "report-29958632"
 not found`. A CronJob keeps as many finished Jobs as its history limits
 allow and deletes the rest. When its Jobs have `ttlSecondsAfterFinished` as
-well, two controllers delete the same Jobs, and the CronJob finds some of
-them gone already. They were to go, so nothing is lost. It is said once
-about each such Job, so a `throttle` does not hold it back for long. A
-delete that really fails, because it is forbidden or times out, has the
-same reason, and so have the failures of other controllers; the kind and
-the message tell this one apart.
+well, or somebody cleans up by hand, the CronJob finds some of them gone
+already. They were to go, so nothing is lost. It is said about another Job
+each time, so a `throttle` does not hold it back for long. A delete that
+really fails has the same reason, and its message can say "not found" too:
+of the service of an admission webhook, or of a role. So the entry takes
+the whole message, with `messageMatches`, and not a part of it.
 
 `UnexpectedJob`, with the message `Saw a job that the controller did not
 create or forgot`. Somebody started a Job by hand, with `kubectl create job
 --from=cronjob/report`. Such a Job belongs to the CronJob, which did not
-start it and says so every time it looks, until the Job has finished. A
-controller that lost track of a Job of its own says the same, and the event
-does not tell which it was; there is nothing to do about either.
+start it and says so every time it looks, until the Job has finished. Most
+of the time that is all there is to it. But the CronJob does not count such
+a Job as one of its own: with `concurrencyPolicy: Forbid` it starts the
+next run beside it. And it says the same of a Job it lost track of, or of
+one that an earlier CronJob of the same name left behind, which may never
+finish. So the entry drops it for a while, not for good.
 
 ```yaml
 ignore:
   - kinds: [event]
     reasons: [FailedDelete]
     workloads: [CronJob/*]
-    messageContains: ["not found"]
+    messageMatches: ['^Deleted job: jobs\.batch "[^"]+" not found$']
   - kinds: [event]
     reasons: [UnexpectedJob]
+    workloads: [CronJob/*]
+    eventYoungerThan: 1h
 ```
 
 ### Reports about jeblog itself
@@ -542,13 +625,39 @@ included, and checks back: if the claim was neither completed nor renewed
 (30 seconds by default), the winner is dead, and the record is taken over.
 
 A replica that starts catches up on the crashes of the last `maxAge` (10
-minutes by default); the claims tell it what was already delivered. Of the
-events it catches up on those from the time when no replica was running,
-again no further back than `maxAge`. What occurred while a replica was
-running, that replica has dealt with, and an event it dropped must not be
-judged a second time: the pod it was about may be gone by now, and with it
-the reason to drop it. From then on a replica reports what changes, however
-long a record has to wait for its turn. Crashes go before events, because their logs do not
+minutes by default); the claims tell it what was already delivered. With
+the events it goes by what the replicas before it have said. Every running
+replica writes into the heartbeat how far it has come: up to which point in
+the stream of events it has dealt with each of them, by dropping its record,
+claiming it or delivering it. A replica that starts leaves those events
+alone. An event that was dropped must not be judged a second time: the pod
+it was about may be gone by now, and with it the reason to drop it.
+
+Everything else that is no older than `maxAge` the starting replica judges
+itself: what was written while no replica was running, also when it tells
+of something that occurred before; what a replica had not got to when it
+was stopped or died; and all of it when nobody has said anything, as on the
+first start or after an update from a version that did not say. It also
+keeps every record that is claimed and not delivered, however old, because
+the replica that has it may be on its way out: a record that waits for a
+sink to come back survives a rollout this way, and the restart of every
+replica too.
+
+A replica says how far it has come with every heartbeat, a third of
+`ha.claimTTL` apart (10 seconds by default), and once more when it is
+stopped. A replica that starts while another is running waits for that
+word before it reads the events, so it is ready up to that much later. What
+a replica dealt with after its last word and before it died is judged
+again by the next one.
+
+What a replica has said holds for the types of events it collected. A
+replica that collects more than the ones before it looks back the whole of
+`maxAge`. A change of the `ignore` entries or of the routes applies to what
+occurs from then on: events that were judged by the rules of their time are
+not judged again by the new ones.
+
+Once it runs, a replica reports what changes, however long a record has to
+wait for its turn. Crashes go before events, because their logs do not
 keep.
 
 When a sink refuses a record, for example because Slack is down, the replica
@@ -565,6 +674,14 @@ What this guarantees, and what it does not:
   replica dies or is stopped between sending a message and recording that it
   did. The other replica then sends the record again, to every sink of the
   record: it cannot know which ones already have it.
+- When no replica is left, a record that was claimed and not delivered waits
+  for the next one to start: its claim is kept for `maxAge` and five minutes
+  more. The record of a crash is made again from the pod, so only while the
+  pod is there and still shows that crash. The record of an event is made
+  again from the event, so only for as long as Kubernetes keeps that (an
+  hour by default), and only of its latest occurrence: if the event occurred
+  again in the meantime and a `throttle` held that occurrence back, nothing
+  is delivered until the window ends.
 - If the API server cannot be reached for claims, records are delivered
   anyway. A duplicate is better than a lost crash.
 - A route's `throttle` window belongs to the record that opened it. That
@@ -590,7 +707,8 @@ What this guarantees, and what it does not:
 
 The claims live in jeblog's own namespace, carry the labels
 `app.kubernetes.io/managed-by=jeblog` and `app.kubernetes.io/instance` (the
-name of the release), and are removed when they expire. Two releases may
+name of the release), and are removed a minute after they expire; a claim
+that was not done is kept for `maxAge` and five minutes more. Two releases may
 share a namespace: each sees only its own leases. Outside the chart, give
 each installation its own `--instance`.
 
@@ -600,6 +718,8 @@ has joined a running service; if nobody does until it expires (`ha.claimTTL`,
 30 seconds by default), jeblog was down, and the replica that takes the
 heartbeat over [announces the start](#reports-about-jeblog-itself). A replica
 that dies without warning is reported by the other one like any crashed pod.
+The heartbeat also carries, in the annotation `jeblog.dev/events-settled`,
+how far each replica has come with the events, as described above.
 
 ## Permissions
 
@@ -612,7 +732,7 @@ Nothing else.
 | `pods`: get, list, watch (cluster) | Seeing containers terminate; naming the workload, node and labels in a record about a pod. `get` is for a pod so new that its first event came before it. |
 | `pods/log`: get (cluster) | The last log lines of a crashed container. |
 | `events`: get, list, watch (cluster) | The events. Not needed with `events.enabled: false`. |
-| `deployments`, `replicasets`, `statefulsets`, `daemonsets` (apps), `jobs`, `cronjobs` (batch), `horizontalpodautoscalers` (autoscaling): get, list, watch (cluster) | The labels and annotations of what an event is about when that is not a pod. Only the metadata is asked for; an autoscaler is read whole, for what it scales, and nothing else of it is kept. Not needed with `events.enabled: false`. |
+| `deployments`, `replicasets`, `statefulsets`, `daemonsets` (apps), `jobs`, `cronjobs` (batch), `horizontalpodautoscalers` (autoscaling): get, list, watch (cluster) | The labels and annotations of what an event is about when that is not a pod; `get` for an object whose first event came before it. Only the metadata is asked for; an autoscaler is read whole, for what it scales, and nothing else of it is kept. Not needed with `events.enabled: false`. |
 | `leases`: get, list, create, update, delete (own namespace) | How the replicas agree on which of them delivers a record, and the heartbeat. |
 
 Without access to Leases jeblog still delivers, and says so in its log, but
@@ -781,6 +901,7 @@ record, so `sum()` over the replicas gives the totals.
 | `jeblog_claims_total{result}` | Claims: `acquired`, `in_progress`, `done`, `takeover`, `error`. |
 | `jeblog_log_fetch_errors_total` | Crashes whose logs could not be read. |
 | `jeblog_queue_length` | Records waiting to be processed. |
+| `jeblog_events_unsettled` | Records of events that the replica has made and neither dropped, claimed nor finished. While it stays above zero, the replica does not say that it has come any further with the events, and a replica that starts judges them again. Zero does not prove the opposite: a replica that cannot tell how far it has come, as after the events were restored from a backup, says nothing either, and logs a warning when that begins. |
 
 An alert worth having:
 

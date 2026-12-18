@@ -139,6 +139,9 @@ func (o *Opsgenie) alert(rec *model.Record) alert {
 		if rec.Message != "" {
 			desc.WriteString("\n" + plainHead(rec.Message, 2000) + "\n")
 		}
+		if h := hint(rec); h != "" {
+			desc.WriteString("\n" + h + "\n")
+		}
 		switch {
 		case c.Logs != "":
 			header := "\nLast log lines:\n"
@@ -157,6 +160,9 @@ func (o *Opsgenie) alert(rec *model.Record) alert {
 		details["count"] = fmt.Sprint(e.Count)
 		fmt.Fprintf(&desc, "%s event %s on %s in namespace %s, seen %d time(s).\n\n%s",
 			e.Type, rec.Reason, e.Object, rec.Namespace, e.Count, plainHead(rec.Message, 10000))
+		if h := hint(rec); h != "" {
+			desc.WriteString("\n\n" + h)
+		}
 	case rec.Lifecycle != nil:
 		l := rec.Lifecycle
 		set("replica", l.Replica)

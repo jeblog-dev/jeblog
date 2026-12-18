@@ -28,8 +28,10 @@ import (
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/resourceversion"
 	"k8s.io/apimachinery/pkg/util/validation"
 	apiwatch "k8s.io/apimachinery/pkg/watch"
 	autoscalingv2client "k8s.io/client-go/kubernetes/typed/autoscaling/v2"
@@ -137,6 +139,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 
 	var pipe *pipeline.Pipeline
 	var report *reporter
+	var events *watch.Events
 	m := metrics.New(version, func() float64 {
 		if pipe == nil {
 			return 0
@@ -156,6 +159,11 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 		SeenTTL: cfg.MaxAge.D() + 5*time.Minute,
 		OnTakeover: func(rec *model.Record) {
 			report.takenOver(rec)
+		},
+		OnSettled: func(rec *model.Record) {
+			if rec.Kind == model.KindEvent {
+				events.Done()
+			}
 		},
 	})
 	report = newReporter(ctx, cfg, log, pipe, namespace, identity)
@@ -184,6 +192,9 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 	podLister := corelisters.NewPodLister(podInformer.GetIndexer())
 	synced := []cache.InformerSynced{podInformer.HasSynced}
 
+	// owed tells the crash watcher which records are claimed and not done,
+	// when there is one.
+	owed := func() {}
 	if cfg.Crashes.Enabled {
 		crashes := &watch.Crashes{
 			Cluster:    cfg.Cluster,
@@ -198,24 +209,25 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 		if _, err := podInformer.AddEventHandler(crashes.Handler()); err != nil {
 			return err
 		}
+		owed = func() { crashes.Unfinished = unfinishedCrashes(ctx, log, leases, instance) }
 	}
 
 	heartbeat := presence.New(client.CoordinationV1().Leases(namespace), instance, identity, cfg.HA.ClaimTTL.D()).
 		Running(presence.Release{Version: version, Config: cfg.Digest()})
 
 	var eventInformer cache.SharedIndexInformer
-	var events *watch.Events
 	var objects []*objectCache
 	if cfg.Events.Enabled {
 		// What events are about besides pods, for its labels.
 		found := watch.Objects{}
+		caches := map[string]*objectCache{}
 		for _, kind := range watch.ObjectKinds {
 			c, err := newObjectCache(log, client, kind)
 			if err != nil {
 				return err
 			}
 			objects = append(objects, c)
-			found[kind.Kind] = c.informer.GetStore()
+			found[kind.Kind], caches[kind.Kind] = c.informer.GetStore(), c
 		}
 		events = &watch.Events{
 			Cluster: cfg.Cluster,
@@ -224,31 +236,48 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 			Pods:    podLister,
 			Objects: found,
 			Submit:  submit,
+			Logger:  log,
 			Fetch: func(ctx context.Context, namespace, name string) (*corev1.Pod, error) {
 				return client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
 			},
 			SubmitIncomplete: func(rec *model.Record, complete func(context.Context, *model.Record)) {
 				pipe.SubmitIncomplete(ctx, rec, complete)
 			},
+			FetchObject: func(ctx context.Context, kind, namespace, name string) (metav1.Object, error) {
+				return caches[kind].fetch(ctx, client, namespace, name)
+			},
 		}
 		selector := events.FieldSelector()
 		all := client.CoreV1().Events(metav1.NamespaceAll)
 		eventInformer, err = newInformer(client, &corev1.Event{}, stripManagedFields,
+			// Either way of listing tells the watcher as of which resource
+			// version the list is, before the informer has it.
 			func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
 				o.FieldSelector = selector
-				return all.List(ctx, o)
+				list, err := all.List(ctx, o)
+				if err == nil {
+					events.Listed(list.ResourceVersion)
+				}
+				return list, err
 			},
 			func(ctx context.Context, o metav1.ListOptions) (apiwatch.Interface, error) {
 				o.FieldSelector = selector
-				return all.Watch(ctx, o)
+				w, err := all.Watch(ctx, o)
+				if err != nil || o.SendInitialEvents == nil || !*o.SendInitialEvents {
+					return w, err
+				}
+				return listEnds(w, events.Listed), nil
 			})
 		if err != nil {
 			return err
 		}
-		if _, err := eventInformer.AddEventHandler(events.Handler()); err != nil {
+		listed, err := eventInformer.AddEventHandler(events.Handler())
+		if err != nil {
 			return err
 		}
-		synced = append(synced, eventInformer.HasSynced)
+		synced = append(synced, eventInformer.HasSynced, listed.HasSynced)
+		heartbeat.Settling(cfg.Events.Types, events.SettledUpTo, unfinishedFor(cfg))
+		m.WatchEvents(func() float64 { return float64(events.Unsettled()) })
 	}
 
 	var ready atomic.Bool
@@ -266,6 +295,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 	// Start pods first and wait for them, so that the first events already
 	// find their pods in the cache. The same goes for the other objects,
 	// except that jeblog does not depend on them.
+	owed()
 	go podInformer.RunWithContext(ctx)
 	for _, c := range objects {
 		go c.informer.RunWithContext(ctx)
@@ -275,22 +305,38 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 	}
 	awaitObjects(ctx, log, objects, objectsTimeout)
 	if eventInformer != nil {
-		events.Since = handedOver(ctx, log, heartbeat)
+		events.Settled, events.Unfinished = handedOver(ctx, log, heartbeat, leases, instance, cfg.HA.ClaimTTL.D())
 		go eventInformer.RunWithContext(ctx)
 	}
 	if !cache.WaitForCacheSync(ctx.Done(), synced...) {
 		return shutdown(ctx, log, server, pipeDone, errors.New("the caches did not sync"))
 	}
+	if events != nil {
+		// The events that were there are all read: now they are reported.
+		// Not in the way of anything else, as a full queue holds it up.
+		go events.Started()
+	}
 	ready.Store(true)
 	log.Info("watching")
 
-	go sweep(ctx, log, leases)
+	go sweep(ctx, log, leases, unfinishedFor(cfg))
 	go announce(ctx, log, report, heartbeat)
 
 	select {
 	case <-ctx.Done():
 		report.stopping()
-		return shutdown(ctx, log, server, pipeDone, nil)
+		err := shutdown(ctx, log, server, pipeDone, nil)
+		if events != nil {
+			// What this replica has dealt with since its last heartbeat is
+			// said now, or the next one to start would judge it again.
+			// Whatever it was stopped over is not settled, and not said.
+			lastCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := heartbeat.Last(lastCtx); err != nil {
+				log.Warn("could not say how far this replica came with the events; the next one to start looks at the last of them again", "error", err)
+			}
+		}
+		return err
 	case err := <-serverErr:
 		return shutdown(ctx, log, server, pipeDone, fmt.Errorf("http server: %w", err))
 	}
@@ -382,37 +428,157 @@ func newInformer(client any, example runtime.Object, transform cache.TransformFu
 	return informer, nil
 }
 
-// handover is how far before the last sign of life of jeblog a starting
-// replica still looks for events. A replica that was running had every
-// event that was written by then, but an event is written a moment after
-// the time it bears, by the clock of another machine.
-const handover = 15 * time.Second
-
-// handedOver returns from when on the events of the past are this replica's
-// to report: the others have been dealt with by a replica that was running
-// when they occurred, or are reported by the replicas that still are. It is
-// the zero time, for all that maxAge allows, when jeblog has not run or
-// that cannot be told.
-//
-// Catching up on what a running replica saw is not only needless. A record
-// that was dropped leaves no trace, so it would be judged again, and by
-// what is true now: an event dropped as that of a young pod would be
-// reported after all once the pod is gone.
-func handedOver(ctx context.Context, log *slog.Logger, heartbeat *presence.Heartbeat) time.Time {
-	alive, err := heartbeat.LastAlive(ctx)
-	switch {
-	case err != nil:
-		if ctx.Err() == nil {
-			log.Warn("could not tell when jeblog was last running; looking back the whole of maxAge", "error", err)
+// listEnds passes on a watch that begins with the objects that are there,
+// which is the other way of listing them, and tells listed the resource
+// version that the list is as of. The API server says so in the bookmark
+// that ends the list.
+func listEnds(w apiwatch.Interface, listed func(resourceVersion string)) apiwatch.Interface {
+	return apiwatch.Filter(w, func(in apiwatch.Event) (apiwatch.Event, bool) {
+		if in.Type == apiwatch.Bookmark {
+			if m, err := meta.Accessor(in.Object); err == nil && m.GetAnnotations()[metav1.InitialEventsAnnotationKey] == "true" {
+				listed(m.GetResourceVersion())
+			}
 		}
-		return time.Time{}
-	case alive.IsZero():
-		return time.Time{}
+		return in, true
+	})
+}
+
+// unfinishedFor is for how long the traces of the past are kept that only
+// a starting replica reads: a claim that ran out without being done, and
+// what a replica that is gone said of the events. Events older than maxAge
+// are not looked at, so nothing older tells anything.
+func unfinishedFor(cfg *config.Config) time.Duration { return cfg.MaxAge.D() + 5*time.Minute }
+
+// handedOver returns what a starting replica goes by to tell which of the
+// events that are there already are its to report.
+//
+// settled tells of an event that a replica that was running has dealt with
+// it for good. The replicas say in the heartbeat up to which resource
+// version they have settled the events: seen each of them, and dropped its
+// record, or claimed it, or delivered it. Judging such an event again is
+// not only needless. A record that was dropped leaves no trace, so it would
+// be judged by what is true now: an event dropped as that of a young pod
+// would be reported after all once the pod is gone. settled is nil, for
+// everything that maxAge allows, when no replica has said anything about
+// the events this one collects.
+//
+// unfinished tells of a record that it has a claim which is not done: a
+// replica set out to deliver it, and may be gone before it has. That record
+// is this replica's to keep as well. The marks are read before the claims:
+// a claim on an event that a mark covers was there when the mark was
+// written, so it is found here unless the record was delivered since.
+//
+// Both are nil when the past cannot be read.
+func handedOver(ctx context.Context, log *slog.Logger, heartbeat *presence.Heartbeat, leases *claim.Leases,
+	instance string, ttl time.Duration) (settled func(resourceVersion string, last time.Time) bool, unfinished func(id string) bool) {
+	ctx, cancel := context.WithTimeout(ctx, ttl/3+15*time.Second)
+	defer cancel()
+
+	marks, err := heartbeat.Marks(ctx)
+	if err == nil {
+		marks, err = latestMarks(ctx, heartbeat, marks, ttl)
 	}
-	if now := time.Now(); alive.After(now) {
-		alive = now
+	var claims map[string]bool
+	if err == nil {
+		claims, err = leases.Unfinished(ctx)
 	}
-	return alive.Add(-handover)
+	if err != nil {
+		if ctx.Err() == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			log.Warn("could not tell what the running replicas have dealt with; looking back the whole of maxAge", "error", err)
+		}
+		return nil, nil
+	}
+	unfinished = claimed(claims, instance)
+	if len(marks) == 0 {
+		log.Info("no replica has said how far it came with the events; looking back the whole of maxAge")
+		return nil, unfinished
+	}
+	log.Info("leaving alone the events that a replica has dealt with",
+		"upTo", marks[len(marks)-1].UpTo, "said", marks[len(marks)-1].At.Format(time.RFC3339), "unfinished", len(claims))
+	return func(resourceVersion string, last time.Time) bool {
+		for _, m := range marks {
+			// An event that bears a later time than the mark is not one that
+			// its writer saw, whatever the versions say: they start over
+			// when the store of the events is put back or replaced.
+			if c, err := resourceversion.CompareResourceVersion(resourceVersion, m.UpTo); err == nil && c <= 0 && !last.After(m.At) {
+				return true
+			}
+		}
+		return false
+	}, unfinished
+}
+
+// claimed returns the test for a record ID being among the claims.
+func claimed(claims map[string]bool, instance string) func(id string) bool {
+	return func(id string) bool { return claims[claim.Name(instance, "record/"+id)] }
+}
+
+// unfinishedCrashes tells a replica that starts which records have a claim
+// that is not done, for the crashes it finds: one of them that is older
+// than maxAge is taken up all the same, as the replica that claimed it may
+// be gone, or going, before it has delivered. It is read before the pods
+// are; a crash older than maxAge was claimed long before. The result is nil
+// when the claims cannot be read, and crashes older than maxAge are then
+// left alone.
+func unfinishedCrashes(ctx context.Context, log *slog.Logger, leases *claim.Leases, instance string) func(id string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	claims, err := leases.Unfinished(ctx)
+	if err != nil {
+		if ctx.Err() == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			log.Warn("could not read the claims; a crash older than maxAge that was claimed and not delivered is not taken up", "error", err)
+		}
+		return nil
+	}
+	return claimed(claims, instance)
+}
+
+// latestMarks waits for a replica that runs to say again how far it has
+// come, and returns the marks as they are then. A running replica says so
+// with every heartbeat, and what it says next covers what it has dealt
+// with since; waiting for that leaves next to nothing between the mark and
+// the start of this replica. When no replica has said anything for the TTL,
+// none is running, and there is nothing to wait for.
+func latestMarks(ctx context.Context, heartbeat *presence.Heartbeat, marks []presence.Mark, ttl time.Duration) ([]presence.Mark, error) {
+	latest := func(marks []presence.Mark) (at time.Time) {
+		if len(marks) > 0 {
+			at = marks[len(marks)-1].At
+		}
+		return at
+	}
+	seen := latest(marks)
+	if seen.IsZero() || time.Since(seen) >= ttl {
+		return marks, nil
+	}
+	poll := time.NewTicker(min(max(ttl/20, 50*time.Millisecond), time.Second))
+	defer poll.Stop()
+	// A replica that runs says so every third of the TTL, counted from when
+	// it last did, not from now. That is by its clock, though: one that is
+	// ahead of this one's does not make the wait any longer than it can be.
+	every := ttl/3 + time.Second
+	deadline := time.After(min(time.Until(seen.Add(every)), every))
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline:
+			// One more look: the word may have come since the last one.
+			if again, err := heartbeat.Marks(ctx); err == nil {
+				marks = again
+			}
+			return marks, nil
+		case <-poll.C:
+		}
+		again, err := heartbeat.Marks(ctx)
+		if err != nil {
+			// What was read stays true; one failed read is no reason to
+			// take nothing for dealt with.
+			continue
+		}
+		if marks = again; latest(marks).After(seen) {
+			return marks, nil
+		}
+	}
 }
 
 // objectsTimeout is how long the start waits for the objects that events
@@ -436,6 +602,28 @@ type objectCache struct {
 // metadata is asked for, so a status that changes all day costs little, and
 // of that only what records can use is kept. An autoscaler is read whole,
 // because what it scales is not in its metadata, and cut down to that.
+// fetch reads one object of the kind from the cluster, for an event that
+// got here before its object got into the cache. A kind whose cache never
+// filled cannot be read, or is still being read: asking for one object of
+// it would fare no better, so nothing is asked and nil returned.
+func (c *objectCache) fetch(ctx context.Context, client clients, namespace, name string) (metav1.Object, error) {
+	if c == nil || !c.informer.HasSynced() {
+		return nil, nil
+	}
+	if c.kind.Kind == watch.Autoscaler {
+		hpa, err := client.AutoscalingV2().HorizontalPodAutoscalers(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return hpa, nil
+	}
+	obj, err := client.Metadata().Resource(c.kind.Resource).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
 func newObjectCache(log *slog.Logger, client clients, kind watch.ObjectKind) (*objectCache, error) {
 	var informer cache.SharedIndexInformer
 	var err error
@@ -549,7 +737,7 @@ func announce(ctx context.Context, log *slog.Logger, report *reporter, heartbeat
 }
 
 // sweep removes expired leases now and then, so that they do not pile up.
-func sweep(ctx context.Context, log *slog.Logger, leases *claim.Leases) {
+func sweep(ctx context.Context, log *slog.Logger, leases *claim.Leases, unfinished time.Duration) {
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 	for {
@@ -557,7 +745,7 @@ func sweep(ctx context.Context, log *slog.Logger, leases *claim.Leases) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			n, err := leases.Sweep(ctx, time.Minute)
+			n, err := leases.Sweep(ctx, time.Minute, unfinished)
 			if err != nil && ctx.Err() == nil {
 				log.Warn("removing expired leases failed", "error", err)
 			} else if n > 0 {

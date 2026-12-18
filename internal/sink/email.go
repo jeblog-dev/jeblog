@@ -342,6 +342,9 @@ func (e *Email) body(rec *model.Record) string {
 		default:
 			b.WriteString("\nThe container wrote no logs.\n")
 		}
+		if h := hint(rec); h != "" {
+			b.WriteString("\n" + h + "\n")
+		}
 	case rec.Event != nil:
 		ev := rec.Event
 		fmt.Fprintf(&b, "%s event %s on %s.\n\n", orDefault(ev.Type, "Kubernetes"), rec.Reason, ev.Object)
@@ -361,6 +364,9 @@ func (e *Email) body(rec *model.Record) string {
 		}
 		if !rec.Time.IsZero() {
 			field("Last seen", rec.Time.UTC().Format(time.RFC3339))
+		}
+		if h := hint(rec); h != "" {
+			b.WriteString("\n" + h + "\n")
 		}
 	case rec.Lifecycle != nil:
 		l := rec.Lifecycle

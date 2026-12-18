@@ -18,30 +18,40 @@ import (
 // from what the objects say, see since.
 type history struct {
 	mu     sync.Mutex
-	series map[string][]time.Time
+	series map[string]series
 	swept  time.Time
 }
 
+// series is what is remembered under one key: the times of the
+// occurrences, oldest first, and when something was last added.
+type series struct {
+	times []time.Time
+	added time.Time
+}
+
 // add records occurrences under key and returns what is remembered for the
-// key, oldest first. now is used only to forget what nothing has been added
-// to for long; what is remembered goes by the times of the events.
+// key, oldest first. What is remembered goes by the times of the events, as
+// a record is counted by its own time. now tells what is past, and so what
+// can be forgotten.
 func (h *history) add(key string, times []time.Time, now time.Time) []time.Time {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.series == nil {
-		h.series = make(map[string][]time.Time)
+		h.series = make(map[string]series)
 	}
 	if now.Sub(h.swept) >= config.MaxFrequencyWithin/4 {
 		h.swept = now
 		for k, s := range h.series {
-			if now.Sub(s[len(s)-1]) > config.MaxFrequencyWithin {
+			// By when it was added to and not by the times it holds: one
+			// that lies ahead would keep the key for as long as it does.
+			if now.Sub(s.added) > config.MaxFrequencyWithin {
 				delete(h.series, k)
 			}
 		}
 	}
 
 	// A new slice each time: the one returned before belongs to a record.
-	s := slices.Concat(h.series[key], times)
+	s := slices.Concat(h.series[key].times, times)
 	if len(s) == 0 {
 		return nil
 	}
@@ -50,13 +60,30 @@ func (h *history) add(key string, times []time.Time, now time.Time) []time.Time 
 	if !slices.IsSortedFunc(s, time.Time.Compare) {
 		slices.SortStableFunc(s, time.Time.Compare)
 	}
-	horizon := s[len(s)-1].Add(-config.MaxFrequencyWithin)
-	from := max(len(s)-config.MaxFrequencyCount, 0)
-	for s[from].Before(horizon) {
-		from++
+	// A sender whose clock is ahead bears times that have not come. They
+	// stay as they are, or its records would find nothing at their own
+	// time, but they are kept apart from what has happened: they must not
+	// push it out of what is remembered, however many they are and however
+	// far ahead.
+	ahead, _ := slices.BinarySearchFunc(s, now, func(t, now time.Time) int {
+		if t.After(now) {
+			return 1
+		}
+		return -1
+	})
+	if spare := len(s) - ahead - config.MaxFrequencyCount; spare > 0 {
+		s = slices.Delete(s, ahead, ahead+spare)
+	}
+	from := max(ahead-config.MaxFrequencyCount, 0)
+	if ahead > 0 {
+		// Nothing has occurred later than now.
+		horizon := s[ahead-1].Add(-config.MaxFrequencyWithin)
+		for s[from].Before(horizon) {
+			from++
+		}
 	}
 	s = s[from:]
-	h.series[key] = s
+	h.series[key] = series{times: s, added: now}
 	return s
 }
 
@@ -86,12 +113,26 @@ func spread(from, to time.Time, n int) []time.Time {
 	return out
 }
 
+// get returns what is remembered for key, oldest first.
+func (h *history) get(key string) []time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.series[key].times
+}
+
 // since returns the occurrences of an event that is seen for the first time
-// and says it has occurred n times from first to last. When they were is not
-// known, so they are taken to be evenly apart. For an event that has been
-// repeating for hours and came in a burst just now that is too few of late:
-// until the history has been watched for as long as a condition looks back,
-// the condition can take such an event for a rarer one than it is.
+// and says it has occurred n times from first to last. When they were is
+// not known, and a guess must not make more of the latest past than there
+// was: a replica that has watched all along knows, and a record that it
+// drops for occurring seldom must not go out because another replica
+// guessed. So the last one is where the event says it was and all the
+// others are taken to be as old as they can be, at first. A stretch of
+// time that ends at last or later and reaches back to first then holds
+// them all, which is right, and a shorter one holds the last alone, which
+// is never too many. One that ends before last must not be given them, see
+// certain. Until the
+// history has been watched for as long as a condition looks back, the
+// condition can so take an event for a rarer one than it is.
 func since(first, last time.Time, n int) []time.Time {
 	switch {
 	case n <= 1 || first.IsZero():
@@ -99,11 +140,14 @@ func since(first, last time.Time, n int) []time.Time {
 	case !first.Before(last):
 		// All of them at one time, as far as the event tells.
 		return spread(last, last, n)
+	case last.Sub(first) > config.MaxFrequencyWithin:
+		// The others are too old to matter.
+		return []time.Time{last}
 	}
-	// One at first, the others evenly up to last.
-	out := spread(first, last, n-1)
-	if last.Sub(first) <= config.MaxFrequencyWithin && len(out) < config.MaxFrequencyCount {
-		out = append([]time.Time{first}, out...)
+	out := make([]time.Time, min(n, config.MaxFrequencyCount))
+	for i := range out {
+		out[i] = first
 	}
+	out[len(out)-1] = last
 	return out
 }

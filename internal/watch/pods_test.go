@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
@@ -299,6 +300,43 @@ func TestChangedReportsWhatIsNew(t *testing.T) {
 	c.Changed(nil, crashed)
 	if len(*got) != 3 {
 		t.Fatalf("a pod that appeared with a terminated container was not reported")
+	}
+}
+
+// A crash that a replica claimed and did not deliver is taken up by one
+// that starts, however long ago it was: nothing else would deliver it once
+// the other replica is gone.
+func TestOldCrashThatIsClaimedAndNotDeliveredIsTakenUp(t *testing.T) {
+	old := func(name string) *corev1.Pod {
+		p := pod(corev1.ContainerStatus{Name: "app", RestartCount: 2, State: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error", ContainerID: "c://" + name,
+				FinishedAt: metav1.NewTime(now.Add(-3 * time.Hour))}}})
+		p.Name, p.UID = name, types.UID("uid-"+name)
+		return p
+	}
+	c, got := newCrashes(t)
+	var asked []string
+	c.Unfinished = func(id string) bool {
+		asked = append(asked, id)
+		return strings.Contains(id, "uid-owed")
+	}
+	c.Observe(old("owed"))
+	c.Observe(old("done"))
+	if len(*got) != 1 || (*got)[0].rec.Pod != "owed" {
+		t.Fatalf("%d records, want the one of the crash that is claimed and not delivered", len(*got))
+	}
+	if len(asked) != 2 {
+		t.Errorf("asked about %v, want both crashes", asked)
+	}
+
+	// A crash within MaxAge is reported whatever the claims say.
+	c, got = newCrashes(t)
+	c.Unfinished = func(string) bool { return false }
+	recent := old("recent")
+	recent.Status.ContainerStatuses[0].State.Terminated.FinishedAt = metav1.NewTime(now.Add(-time.Minute))
+	c.Observe(recent)
+	if len(*got) != 1 {
+		t.Errorf("%d records for a crash of a minute ago, want 1", len(*got))
 	}
 }
 

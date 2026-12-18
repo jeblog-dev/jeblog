@@ -6,18 +6,21 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/metadata"
 	metadatafake "k8s.io/client-go/metadata/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/jeblog-dev/jeblog/internal/claim"
 	"github.com/jeblog-dev/jeblog/internal/config"
@@ -36,7 +39,26 @@ func newCluster(objects ...runtime.Object) *cluster {
 	if err := metav1.AddMetaToScheme(scheme); err != nil {
 		panic(err)
 	}
-	return &cluster{fake.NewSimpleClientset(), metadatafake.NewSimpleMetadataClient(scheme, objects...)}
+	client := fake.NewSimpleClientset()
+	// The fake API server counts the versions of the events, for its lists
+	// and watches, and does not write them into the events. This does, with
+	// the same count.
+	var mu sync.Mutex
+	version := int64(1)
+	stamp := func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if write, ok := action.(interface{ GetObject() runtime.Object }); ok {
+			if m, err := meta.Accessor(write.GetObject()); err == nil {
+				mu.Lock()
+				version++
+				m.SetResourceVersion(strconv.FormatInt(version, 10))
+				mu.Unlock()
+			}
+		}
+		return false, nil, nil
+	}
+	client.PrependReactor("create", "events", stamp)
+	client.PrependReactor("update", "events", stamp)
+	return &cluster{client, metadatafake.NewSimpleMetadataClient(scheme, objects...)}
 }
 
 func (c *cluster) Metadata() metadata.Interface { return c.objects }

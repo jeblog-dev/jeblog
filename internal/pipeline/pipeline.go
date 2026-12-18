@@ -61,6 +61,13 @@ type Options struct {
 	// OnTakeover, when set, is called with a record this replica is about to
 	// deliver in place of the replica that claimed it and did not finish.
 	OnTakeover func(rec *model.Record)
+	// OnSettled, when set, is called once for every record that was
+	// submitted, when it is settled: when the record was dropped, or there
+	// is a claim on it for the other replicas to see, or this replica is
+	// finished with it. Until then the record is known to this replica
+	// only, and lost with it. A record that the replica is stopped over is
+	// never settled.
+	OnSettled func(rec *model.Record)
 }
 
 // Pipeline routes, claims and delivers records.
@@ -99,6 +106,8 @@ type item struct {
 	pending []string
 	// rounds counts the rounds of delivery made.
 	rounds int
+	// settled is set once OnSettled was called for the record.
+	settled bool
 }
 
 const (
@@ -176,6 +185,8 @@ func (p *Pipeline) SubmitIncomplete(ctx context.Context, rec *model.Record, comp
 
 func (p *Pipeline) submit(ctx context.Context, it *item) {
 	if !p.seen.Add(it.rec.ID) {
+		// The record that was submitted first is the one that counts.
+		p.settle(it)
 		return
 	}
 	select {
@@ -257,6 +268,17 @@ func (p *Pipeline) drain(ctx context.Context) {
 	}
 }
 
+// settle tells whoever submitted the record that it is settled.
+func (p *Pipeline) settle(it *item) {
+	if it.settled {
+		return
+	}
+	it.settled = true
+	if p.opts.OnSettled != nil {
+		p.opts.OnSettled(it.rec)
+	}
+}
+
 func (p *Pipeline) process(ctx context.Context, it *item) {
 	rec := it.rec
 	log := p.opts.Logger.With("record", rec.ID, "kind", rec.Kind, "namespace", rec.Namespace)
@@ -270,16 +292,24 @@ func (p *Pipeline) process(ctx context.Context, it *item) {
 		if it.complete != nil {
 			it.complete(ctx, rec)
 			it.complete = nil
+			if ctx.Err() != nil {
+				// Stopped over it: the record may lack what it was to be
+				// judged by, and is not judged, nor settled.
+				return
+			}
 		}
 		if p.opts.Router.Ignored(rec) {
 			p.opts.Metrics.Skipped.WithLabelValues(string(rec.Kind), "ignored").Inc()
+			p.settle(it)
 			return
 		}
 		it.routes = p.opts.Router.Route(rec)
 		if len(it.routes) == 0 {
 			p.opts.Metrics.Skipped.WithLabelValues(string(rec.Kind), "unrouted").Inc()
+			p.settle(it)
 			return
 		}
+		rec.Hint = p.opts.Router.Hint(rec)
 		if it.enrich != nil {
 			it.enrich(ctx, rec)
 		}
@@ -296,8 +326,28 @@ func (p *Pipeline) process(ctx context.Context, it *item) {
 			return
 		}
 	case it.targeted:
-		// Claiming failed earlier and the record went out without a claim;
-		// carry on that way.
+		// Claiming failed earlier and the record went out without a claim.
+		// Ask again: until there is one, the record is known to this
+		// replica only.
+		state, _, err := p.opts.Claimer.Acquire(ctx, key, p.opts.ClaimTTL)
+		if err != nil {
+			// Carry on without, as before.
+			break
+		}
+		p.settle(it)
+		switch state {
+		case claim.Done:
+			// Another replica has delivered it meanwhile, to all its sinks.
+			p.opts.Metrics.Claims.WithLabelValues(state.String()).Inc()
+			p.opts.Metrics.Skipped.WithLabelValues(string(rec.Kind), "peer").Inc()
+			return
+		case claim.Acquired:
+			p.opts.Metrics.Claims.WithLabelValues(state.String()).Inc()
+			it.claimed = true
+		}
+		// With the record in the hands of another replica as well, this
+		// one still owes it to the sinks that are left: the other cannot
+		// know that some have it, and may be gone before it is done.
 	default:
 		state, remaining, err := p.opts.Claimer.Acquire(ctx, key, p.opts.ClaimTTL)
 		if err != nil {
@@ -311,6 +361,9 @@ func (p *Pipeline) process(ctx context.Context, it *item) {
 			p.opts.Metrics.Claims.WithLabelValues("error").Inc()
 			break
 		}
+		// Whatever the answer, there is a claim on the record now, and it
+		// stays until the record is delivered: a replica that starts finds it.
+		p.settle(it)
 		switch state {
 		case claim.Done:
 			p.opts.Metrics.Claims.WithLabelValues(state.String()).Inc()
@@ -402,6 +455,8 @@ func (p *Pipeline) process(ctx context.Context, it *item) {
 
 // complete marks the record as dealt with, for every replica.
 func (p *Pipeline) complete(ctx context.Context, log *slog.Logger, it *item, key string) {
+	// A record that went out without a claim is settled only now.
+	p.settle(it)
 	if !it.claimed {
 		return
 	}

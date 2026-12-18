@@ -67,3 +67,13 @@ func New(version string, queueLen func() float64) *Metrics {
 	}
 	return m
 }
+
+// WatchEvents adds the number of records of events that the pipeline has
+// not settled: not dropped, claimed or finished. While it is above zero the
+// replica does not say that it has come any further with the events.
+func (m *Metrics) WatchEvents(unsettled func() float64) {
+	m.Registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "jeblog_events_unsettled",
+		Help: "Records of events that this replica has made and neither dropped, claimed nor finished. While it is above zero, a starting replica is not told that this one has dealt with the events since.",
+	}, unsettled))
+}

@@ -41,33 +41,56 @@ type Objects map[string]cache.Store
 
 // describe returns the labels and annotations for a record about the
 // object an event names, or nothing when the object is of a kind that is
-// not looked up or is not there any more.
+// not looked up or is not in the caches. whole is false when something
+// that should be in the caches was not: the object itself, or what an
+// autoscaler scales. It may have been made a moment ago and be on its way.
+func (o Objects) describe(ref corev1.ObjectReference) (labels, annotations map[string]string, whole bool) {
+	return o.described(ref, o.find)
+}
+
+// described is describe with another way to find an object than the caches.
 //
 // An autoscaler speaks for what it scales, and the ones that tools make,
 // KEDA for one, are labelled as the tool sees fit and not as the workload
 // is. So the labels of its target come with its own; where both have a
 // label, the autoscaler's is taken.
-func (o Objects) describe(ref corev1.ObjectReference) (labels, annotations map[string]string) {
-	obj := o.find(ref)
+func (o Objects) described(ref corev1.ObjectReference, find func(corev1.ObjectReference) metav1.Object) (labels, annotations map[string]string, whole bool) {
+	if !o.lookedUp(ref) {
+		return nil, nil, true
+	}
+	obj := find(ref)
 	if obj == nil {
-		return nil, nil
+		return nil, nil, false
 	}
 	labels, annotations = obj.GetLabels(), obj.GetAnnotations()
 	hpa, ok := obj.(*autoscalingv2.HorizontalPodAutoscaler)
 	if !ok {
-		return labels, annotations
+		return labels, annotations, true
 	}
-	target := hpa.Spec.ScaleTargetRef
-	if target.Kind == Autoscaler {
-		return labels, annotations
+	target := corev1.ObjectReference{APIVersion: hpa.Spec.ScaleTargetRef.APIVersion, Kind: hpa.Spec.ScaleTargetRef.Kind,
+		Namespace: hpa.Namespace, Name: hpa.Spec.ScaleTargetRef.Name}
+	if target.Kind == Autoscaler || !o.lookedUp(target) {
+		// Of a kind that is not looked up, as one of an operator.
+		return labels, annotations, true
 	}
-	scaled := o.find(corev1.ObjectReference{
-		APIVersion: target.APIVersion, Kind: target.Kind, Namespace: hpa.Namespace, Name: target.Name})
+	scaled := find(target)
 	if scaled == nil {
-		// Gone, or of a kind that is not looked up, as one of an operator.
-		return labels, annotations
+		return labels, annotations, false
 	}
-	return over(scaled.GetLabels(), labels), over(scaled.GetAnnotations(), annotations)
+	return over(scaled.GetLabels(), labels), over(scaled.GetAnnotations(), annotations), true
+}
+
+// lookedUp reports whether the reference is to an object of a kind that
+// there is a cache of. Other API groups have kinds of the same names.
+func (o Objects) lookedUp(ref corev1.ObjectReference) bool {
+	if o[ref.Kind] == nil {
+		return false
+	}
+	if ref.APIVersion == "" {
+		return true
+	}
+	gv, err := schema.ParseGroupVersion(ref.APIVersion)
+	return err == nil && gv.Group == group(ref.Kind)
 }
 
 // over returns base with top laid over it. The maps belong to the caches
@@ -84,33 +107,27 @@ func over(base, top map[string]string) map[string]string {
 	return out
 }
 
-// find returns the object an event is about, or nil when it is of a kind
-// that is not looked up or is not there any more.
+// find returns the object an event is about from the caches, or nil when it
+// is of a kind that is not looked up or is not there.
 func (o Objects) find(ref corev1.ObjectReference) metav1.Object {
-	store := o[ref.Kind]
-	if store == nil {
+	if !o.lookedUp(ref) {
 		return nil
 	}
-	if ref.APIVersion != "" {
-		// Other API groups have kinds of the same names.
-		gv, err := schema.ParseGroupVersion(ref.APIVersion)
-		if err != nil || gv.Group != group(ref.Kind) {
-			return nil
-		}
-	}
-	item, ok, err := store.GetByKey(ref.Namespace + "/" + ref.Name)
+	item, ok, err := o[ref.Kind].GetByKey(ref.Namespace + "/" + ref.Name)
 	if err != nil || !ok {
 		return nil
 	}
 	obj, ok := item.(metav1.Object)
-	if !ok {
-		return nil
-	}
-	if ref.UID != "" && obj.GetUID() != ref.UID {
-		// Another object has taken the name; the one the event is about is gone.
+	if !ok || !sameObject(obj, ref) {
 		return nil
 	}
 	return obj
+}
+
+// sameObject reports whether the object is the one the reference is to, and
+// not another that has taken its name.
+func sameObject(obj metav1.Object, ref corev1.ObjectReference) bool {
+	return ref.UID == "" || obj.GetUID() == ref.UID
 }
 
 func group(kind string) string {

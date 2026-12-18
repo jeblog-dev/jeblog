@@ -13,8 +13,9 @@ cluster: production
 timezone: Europe/Warsaw
 
 # How far back jeblog looks when it starts. Crashes and events older than
-# this are ignored. Events are looked for only from when jeblog was last
-# running: a replica that joins others has none to catch up on.
+# this are ignored, except a record that a replica had claimed and not
+# delivered. Of the events, a replica that starts leaves alone what a
+# replica before it has dealt with, and looks at the rest.
 maxAge: 10m
 
 crashes:
@@ -70,9 +71,15 @@ ignore:
     reasons: [FailedScheduling]
     podYoungerThan: 5m
   # A node that goes away, as nodes do under an autoscaler: its pods are
-  # turned away and the pods of the DaemonSets are cleaned up.
+  # turned away.
   - kinds: [event]
-    reasons: [NodeShutdown, FailedDaemonPod]
+    reasons: [NodeShutdown]
+  # The pods of the DaemonSets are cleaned up then, and the DaemonSet says
+  # FailedDaemonPod of each. It says so of a pod that was evicted or not let
+  # in on a node that stays as well: keep this entry only where nodes come
+  # and go all the time and something else tells of such a pod.
+  - kinds: [event]
+    reasons: [FailedDaemonPod]
   # What comes with it and matters only when it goes on: probes that fail
   # while a pod shuts down. Dropped until the event has been occurring for
   # five minutes.
@@ -82,32 +89,37 @@ ignore:
   # An autoscaler without metrics for pods that have just started. It says so
   # for a moment whenever nodes change, all day, so its event is never new;
   # eventFewerThan goes by how often instead. Dropped while the event, about
-  # the same object and with the same reason, has occurred fewer than 8 times
-  # in the last 5 minutes. within can be up to 1h.
-  #
-  # An autoscaler tries every 15 seconds, so 8 is two minutes: enough for a
-  # pod whose image is on its node, not for one that has to pull it first.
-  # There is little room above it. Kubernetes lets an autoscaler say some 12
-  # events of each reason in a row and then goes quiet, so a count above
-  # that is never reached, and one close to it only by an autoscaler that
-  # had nothing to say for a couple of hours.
+  # the same object and with the same reason, has occurred fewer than 12
+  # times in the last 5 minutes. An autoscaler tries every 15 seconds, so
+  # that is three minutes: time for a pod to pull its image and start. After
+  # those three minutes Kubernetes lets an event through only every five, so
+  # a higher count is reached at five minutes or later. within can be up to
+  # 1h.
   - kinds: [event]
     reasons: [FailedGetResourceMetric, FailedComputeMetricsReplicas]
     eventFewerThan:
-      count: 8
+      count: 12
       within: 5m
   # A CronJob that trims its history and finds a Job gone already, deleted
   # by its ttlSecondsAfterFinished. The Job was to go, so nothing is wrong.
-  # A delete that really fails has the same reason and another message.
+  # A delete that really fails has the same reason, and can say "not found"
+  # of something else; messageMatches takes a record by a regular expression
+  # on its message, here on the whole of it.
   - kinds: [event]
     reasons: [FailedDelete]
     workloads: [CronJob/*]
-    messageContains: ["not found"]
-  # A Job started by hand from a CronJob (kubectl create job --from). The
-  # CronJob says that it did not make it, over and over, until the Job has
-  # finished.
-  - kinds: [event]
-    reasons: [UnexpectedJob]
+    messageMatches: ['^Deleted job: jobs\.batch "[^"]+" not found$']
+  # jeblog knows this noise and some more by name, and ends a message about
+  # it with a hint. What a hint is for can be dropped by the name of the
+  # hint instead of writing the conditions out; the names are globs. Here:
+  # a Job started by hand from a CronJob, which the CronJob keeps saying
+  # until the Job has finished, dropped for the first hour.
+  - hints: [cronjob-manual-job]
+
+# The hints in the messages. Turn them off to keep the messages short;
+# matching by hints works either way.
+hints:
+  enabled: true
 
 sinks:
   # One JSON object per line on stdout, for Loki, Elasticsearch and the like.

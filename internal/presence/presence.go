@@ -12,11 +12,18 @@
 // configuration. A replica that joins with something else is the first of a
 // rolling update, and writes that down in a guarded update too, so that
 // again exactly one replica is told.
+//
+// Each replica also says in the heartbeat how far it has come with the
+// events, for a replica that starts to know which of the events that are
+// there have been dealt with already.
 package presence
 
 import (
 	"context"
+	"encoding/json"
 	"math"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -32,7 +39,24 @@ const (
 
 	annotationVersion = "jeblog.dev/version"
 	annotationConfig  = "jeblog.dev/config"
+	// annotationSettled holds a Mark for every replica, by its identity.
+	annotationSettled = "jeblog.dev/events-settled"
 )
+
+// Mark is what a replica says, each time it renews the heartbeat, of how
+// far it has come with the events. It stays true when the replica is gone.
+type Mark struct {
+	// UpTo is a resource version of the events. The replica has seen every
+	// event as it stood up to there, and has settled what it made of it:
+	// dropped the record, or seen to it that there is a claim on it, or
+	// delivered it.
+	UpTo string `json:"upTo"`
+	// Types are the types of events that the replica collects, sorted. Of
+	// the others it has seen nothing.
+	Types []string `json:"types"`
+	// At is when the replica said so.
+	At time.Time `json:"at"`
+}
 
 // Release is what a replica runs: its version and a digest of its
 // configuration. Either may be empty when it is not known.
@@ -74,6 +98,14 @@ type Heartbeat struct {
 	release  Release
 	ttl      time.Duration
 	now      func() time.Time
+	// types and settled make the Mark of this replica: the types of events
+	// it collects, and the resource version it has settled them up to.
+	types   []string
+	settled func() string
+	// keep is for how long the mark of a replica that is gone is kept.
+	keep time.Duration
+	// ran is set once Run has renewed the heartbeat.
+	ran atomic.Bool
 }
 
 // New returns the Heartbeat of an installation, which its replicas share. The
@@ -91,20 +123,80 @@ func (h *Heartbeat) Running(release Release) *Heartbeat {
 	return h
 }
 
-// LastAlive returns when a replica of the installation was last known to be
-// running: when the heartbeat was last renewed. It is the zero time when
-// there is no heartbeat, because jeblog has not run here or its trace is
-// gone. It is for a replica that has not joined yet; afterwards the answer
-// is this replica.
-func (h *Heartbeat) LastAlive(ctx context.Context) (time.Time, error) {
+// Settling makes the heartbeat carry how far this replica has come with the
+// events of the given types: settled returns the resource version up to
+// which it has settled them, or "" when it cannot say. The mark of a
+// replica that is gone is kept for keep, which is to be for as long as it
+// can tell a starting replica something.
+func (h *Heartbeat) Settling(types []string, settled func() string, keep time.Duration) *Heartbeat {
+	h.types = slices.Sorted(slices.Values(types))
+	h.settled, h.keep = settled, keep
+	return h
+}
+
+// Marks returns how far the replicas that run, or ran, have come with the
+// events that this one collects. A replica that collected fewer types says
+// nothing of the others, so its mark is left out. The result is empty when
+// no replica has said anything, as when jeblog has not run here or ran
+// without events.
+func (h *Heartbeat) Marks(ctx context.Context) ([]Mark, error) {
 	lease, err := h.client.Get(ctx, h.name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return time.Time{}, nil
+		return nil, nil
 	}
 	if err != nil {
-		return time.Time{}, err
+		return nil, err
 	}
-	return renewTime(lease), nil
+	var marks []Mark
+	for _, m := range marksOf(lease) {
+		covers := func(t string) bool { return slices.Contains(m.Types, t) }
+		if m.UpTo != "" && len(h.types) > 0 && !slices.ContainsFunc(h.types, func(t string) bool { return !covers(t) }) {
+			marks = append(marks, m)
+		}
+	}
+	slices.SortFunc(marks, func(a, b Mark) int { return a.At.Compare(b.At) })
+	return marks, nil
+}
+
+func marksOf(lease *coordinationv1.Lease) map[string]Mark {
+	marks := map[string]Mark{}
+	// What cannot be read says nothing, and neither does a null.
+	if err := json.Unmarshal([]byte(lease.Annotations[annotationSettled]), &marks); err != nil || marks == nil {
+		return map[string]Mark{}
+	}
+	return marks
+}
+
+// mark writes down how far this replica has come with the events, and
+// forgets the replicas that have been gone for long.
+func (h *Heartbeat) mark(lease *coordinationv1.Lease, now time.Time) {
+	if h.settled == nil {
+		// A replica that does not collect events leaves alone what the
+		// others say.
+		return
+	}
+	marks := marksOf(lease)
+	for identity, m := range marks {
+		if now.Sub(m.At) > h.keep {
+			delete(marks, identity)
+		}
+	}
+	delete(marks, h.identity)
+	if upTo := h.settled(); upTo != "" {
+		marks[h.identity] = Mark{UpTo: upTo, Types: h.types, At: now}
+	}
+	if len(marks) == 0 {
+		delete(lease.Annotations, annotationSettled)
+		return
+	}
+	data, err := json.Marshal(marks)
+	if err != nil {
+		return
+	}
+	if lease.Annotations == nil {
+		lease.Annotations = map[string]string{}
+	}
+	lease.Annotations[annotationSettled] = string(data)
 }
 
 // Join finds out whether the service was running when this replica started.
@@ -211,7 +303,10 @@ func (h *Heartbeat) Run(ctx context.Context, onError func(error)) {
 	ticker := time.NewTicker(h.ttl / 3)
 	defer ticker.Stop()
 	for {
-		if err := h.Beat(ctx); err != nil && ctx.Err() == nil && onError != nil {
+		err := h.Beat(ctx)
+		if err == nil {
+			h.ran.Store(true)
+		} else if ctx.Err() == nil && onError != nil {
 			onError(err)
 		}
 		select {
@@ -220,6 +315,18 @@ func (h *Heartbeat) Run(ctx context.Context, onError func(error)) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// Last renews the heartbeat once more, for a replica that is stopping and
+// has finished its work: what it has come to with the events since the
+// heartbeat before is said for the replicas that start later. It does
+// nothing for a replica that never got to Run, which is not known to the
+// others.
+func (h *Heartbeat) Last(ctx context.Context) error {
+	if !h.ran.Load() || h.settled == nil {
+		return nil
+	}
+	return h.Beat(ctx)
 }
 
 // Beat renews the heartbeat once.
@@ -280,6 +387,7 @@ func (h *Heartbeat) stamp(lease *coordinationv1.Lease, started bool) *coordinati
 	lease.Spec.HolderIdentity = &h.identity
 	lease.Spec.RenewTime = &now
 	lease.Spec.LeaseDurationSeconds = &seconds
+	h.mark(lease, now.Time)
 	return lease
 }
 

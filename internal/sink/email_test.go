@@ -535,3 +535,18 @@ func TestEmailLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestEmailShowsTheHint(t *testing.T) {
+	srv := &smtpServer{}
+	host, port := startSMTP(t, srv)
+	if err := emailSink(host, port, nil).Send(context.Background(), hintedRecord()); err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	msg, _ := mail.ReadMessage(strings.NewReader(srv.data))
+	body, _ := io.ReadAll(quotedprintable.NewReader(msg.Body))
+	if want := "Hint: A node is <on> its way. To drop records like this one, add an entry with hints: [pod-waiting-for-node] to ignore."; !strings.Contains(string(body), want) {
+		t.Errorf("body does not contain %q:\n%s", want, body)
+	}
+}

@@ -32,7 +32,8 @@ config:
   # e.g. Europe/Warsaw. UTC when empty.
   timezone: ""
 
-  # How far back to look after a start. Older crashes and events are ignored.
+  # How far back to look after a start. Older crashes and events are
+  # ignored, except a record that was claimed and not delivered.
   maxAge: 10m
 
   crashes:
@@ -54,25 +55,37 @@ config:
   # - kinds: [event]
   #   reasons: [FailedScheduling]
   #   namespaces: [batch-*]
-  # The noise of a pod's first minutes, above all on a node that just joined:
+  # What jeblog knows for noise gets a hint in its message, and can be
+  # dropped by the name of the hint (see "Hints" in the README):
+  # - hints: [kubelet-starting, cronjob-*]
+  # The same written out, to copy with other numbers. The noise of a pod's
+  # first minutes, above all on a node that just joined:
   # - kinds: [event]
   #   reasons: [Unhealthy, FailedMount, NetworkNotReady, FailedCreatePodSandBox]
   #   podYoungerThan: 5m
   # - kinds: [event]
   #   reasons: [InvalidDiskCapacity]
-  # And of a node that goes away; the second entry only until the event has
-  # been occurring for five minutes, the third while it has occurred fewer
-  # than 8 times in 5 minutes:
+  # And of a node that goes away. The second entry only where nodes come and
+  # go all the time: a DaemonSet says FailedDaemonPod of a pod that was
+  # evicted or not let in on a node that stays as well. The third only until
+  # the event has been occurring for five minutes, the fourth while it has
+  # occurred fewer than 12 times in 5 minutes:
   # - kinds: [event]
-  #   reasons: [NodeShutdown, FailedDaemonPod]
+  #   reasons: [NodeShutdown]
+  # - kinds: [event]
+  #   reasons: [FailedDaemonPod]
   # - kinds: [event]
   #   reasons: [Unhealthy]
   #   eventYoungerThan: 5m
   # - kinds: [event]
   #   reasons: [FailedGetResourceMetric, FailedComputeMetricsReplicas]
   #   eventFewerThan:
-  #     count: 8
+  #     count: 12
   #     within: 5m
+
+  # To keep the hints out of the messages (needs an image that knows them):
+  # hints:
+  #   enabled: false
 
   sinks:
     - name: stdout

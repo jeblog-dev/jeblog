@@ -204,10 +204,35 @@ func (l *Leases) Throttle(ctx context.Context, key, owner string, window time.Du
 	return true, nil
 }
 
+// Unfinished returns the names of the claims that are not done: of the
+// records that a replica has claimed, or had claimed when it went away, and
+// that nobody is known to have delivered. See Name for the name of a claim.
+func (l *Leases) Unfinished(ctx context.Context) (map[string]bool, error) {
+	list, err := l.client.List(ctx, metav1.ListOptions{LabelSelector: Selector(l.instance)})
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]bool{}
+	for i := range list.Items {
+		if lease := &list.Items[i]; unfinished(lease) {
+			names[lease.Name] = true
+		}
+	}
+	return names, nil
+}
+
+// unfinished reports whether the lease is a claim that is not done.
+func unfinished(lease *coordinationv1.Lease) bool {
+	return lease.Labels[LabelPurpose] == purposeClaim && lease.Annotations[annotationState] != stateDone
+}
+
 // Sweep deletes leases that expired more than grace ago and returns how many
-// it removed. Every replica may run it; deletions are guarded by the resource
-// version, so a lease that was just taken over is left alone.
-func (l *Leases) Sweep(ctx context.Context, grace time.Duration) (int, error) {
+// it removed. A claim that expired without being done is all that is left
+// of a record that somebody set out to deliver and nobody did; it is kept
+// for unfinished instead, for a replica that starts to find. Every replica
+// may run Sweep; deletions are guarded by the resource version, so a lease
+// that was just taken over is left alone.
+func (l *Leases) Sweep(ctx context.Context, grace, unfinishedGrace time.Duration) (int, error) {
 	list, err := l.client.List(ctx, metav1.ListOptions{LabelSelector: Selector(l.instance)})
 	if err != nil {
 		return 0, err
@@ -215,6 +240,10 @@ func (l *Leases) Sweep(ctx context.Context, grace time.Duration) (int, error) {
 	removed := 0
 	for i := range list.Items {
 		lease := &list.Items[i]
+		grace := grace
+		if unfinished(lease) {
+			grace = max(grace, unfinishedGrace)
+		}
 		if l.expiry(lease).Add(grace).After(l.now()) {
 			continue
 		}

@@ -29,6 +29,12 @@ type Crashes struct {
 	Cluster string
 	Config  config.Crashes
 	MaxAge  time.Duration
+	// Unfinished, when set, reports whether the record with the given ID
+	// has a claim that is not done: a replica set out to deliver it and
+	// has not, or was gone before it had. Such a crash is reported when it
+	// is found at startup however old it is; without the record of this
+	// replica nothing would be left to deliver it once the other is gone.
+	Unfinished func(id string) bool
 	// Client reads the logs.
 	Client corev1client.PodsGetter
 	Pods   corelisters.PodLister
@@ -70,9 +76,10 @@ func (c *Crashes) now() time.Time {
 }
 
 // Observe inspects a pod found when jeblog starts and submits a record for
-// each container that terminated within MaxAge: the catching up on what
-// happened while nothing was watching. The record IDs are stable, so what
-// another replica or an earlier run delivered is recognised and dropped.
+// each container that terminated within MaxAge, or whose record a replica
+// set out to deliver and did not: the catching up on what happened while
+// nothing was watching. The record IDs are stable, so what another replica
+// or an earlier run delivered is recognised and dropped.
 func (c *Crashes) Observe(pod *corev1.Pod) {
 	c.observe(nil, pod, true)
 }
@@ -193,7 +200,7 @@ func (c *Crashes) observeContainer(pod *corev1.Pod, cs corev1.ContainerStatus, i
 			continue
 		}
 		finished := whenTerminated(pod, term)
-		if startup && c.now().Sub(finished) > c.MaxAge {
+		if startup && c.now().Sub(finished) > c.MaxAge && (c.Unfinished == nil || !c.Unfinished(id)) {
 			continue
 		}
 

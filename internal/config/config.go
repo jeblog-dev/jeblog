@@ -56,13 +56,17 @@ type Config struct {
 	// are written in, e.g. Europe/Warsaw. Empty means UTC.
 	Timezone string `json:"timezone"`
 	// MaxAge is how far back jeblog looks. Crashes and events older than this
-	// are ignored, which bounds the catch-up done after a restart. Events
-	// are caught up on only from when jeblog was last running.
+	// are ignored, which bounds the catch-up done after a restart; a record
+	// that a replica had claimed and not delivered is taken up all the
+	// same. Events that a replica has dealt with are not caught up on by
+	// the next one.
 	MaxAge  Duration `json:"maxAge"`
 	Crashes Crashes  `json:"crashes"`
 	Events  Events   `json:"events"`
 	// Ignore drops every record that matches any of the entries, before routing.
 	Ignore []Match `json:"ignore"`
+	// Hints configures what jeblog says about the noise it knows.
+	Hints  Hinting `json:"hints"`
 	Sinks  []Sink  `json:"sinks"`
 	Routes []Route `json:"routes"`
 	HA     HA      `json:"ha"`
@@ -230,6 +234,7 @@ type Match struct {
 	Containers        []string          `json:"containers"`        // globs
 	Reasons           []string          `json:"reasons"`           // globs, e.g. OOMKilled, BackOff
 	MessageContains   []string          `json:"messageContains"`   // parts of the message, in any case
+	MessageMatches    []Pattern         `json:"messageMatches"`    // regular expressions on the message
 	EventTypes        []string          `json:"eventTypes"`        // Warning, Normal
 	Labels            map[string]string `json:"labels"`            // pod labels, exact
 	Annotations       map[string]string `json:"annotations"`       // pod annotations, exact
@@ -248,6 +253,9 @@ type Match struct {
 	// in the configured time zone.
 	Hours        []Hours `json:"hours"`
 	ExcludeHours []Hours `json:"excludeHours"`
+	// Hints matches records that one of these hints is for: the noise jeblog
+	// knows by name. Globs on the names of KnownHints.
+	Hints []string `json:"hints"`
 }
 
 // Frequency is a number of occurrences in a stretch of time.
@@ -276,7 +284,7 @@ func (m Match) IsZero() bool {
 	return len(m.Kinds)+len(m.Namespaces)+len(m.ExcludeNamespaces)+len(m.Workloads)+
 		len(m.Pods)+len(m.Containers)+len(m.Reasons)+len(m.EventTypes)+len(m.Labels) == 0 &&
 		m.PodYoungerThan == 0 && m.EventYoungerThan == 0 && m.EventFewerThan == (Frequency{}) &&
-		len(m.Hours)+len(m.ExcludeHours)+len(m.Annotations)+len(m.MessageContains) == 0
+		len(m.Hours)+len(m.ExcludeHours)+len(m.Annotations)+len(m.MessageContains)+len(m.MessageMatches)+len(m.Hints) == 0
 }
 
 // Sink types.
@@ -301,6 +309,7 @@ func Default() Config {
 			Enabled: true,
 			Types:   []string{"Warning"},
 		},
+		Hints: Hinting{Enabled: true},
 		HA: HA{
 			ClaimTTL:  Duration(30 * time.Second),
 			Retention: Duration(2 * time.Hour),
@@ -716,6 +725,22 @@ func (m Match) validate() error {
 		}
 		if f.Within <= 0 || f.Within.D() > MaxFrequencyWithin {
 			errs = append(errs, fmt.Errorf("match.eventFewerThan.within: must be more than 0 and at most %s", MaxFrequencyWithin))
+		}
+	}
+	for _, p := range m.Hints {
+		if _, err := path.Match(p, ""); err != nil {
+			errs = append(errs, fmt.Errorf("match.hints: malformed pattern %q", p))
+			continue
+		}
+		// A name that no hint has would match nothing, without a word.
+		known := false
+		var names []string
+		for _, h := range hints {
+			known = known || HintNamed([]string{p}, h.Name)
+			names = append(names, h.Name)
+		}
+		if !known {
+			errs = append(errs, fmt.Errorf("match.hints: no hint is called %q; there are %s", p, strings.Join(names, ", ")))
 		}
 	}
 	for _, w := range m.Workloads {

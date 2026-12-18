@@ -3,6 +3,8 @@ package watch
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -100,30 +102,197 @@ func TestObserveEventSkips(t *testing.T) {
 	}
 }
 
-// What occurred while a replica was running is not reported by one that
-// starts afterwards. It still counts towards how often the event occurs.
-func TestObserveSkipsWhatARunningReplicaSaw(t *testing.T) {
-	e, got := newEvents(t, []string{"Warning"})
-	e.Since = now.Add(-time.Minute)
+// versioned returns the event as it stands at a resource version.
+func versioned(ev *corev1.Event, resourceVersion string) *corev1.Event {
+	ev.ResourceVersion = resourceVersion
+	return ev
+}
 
-	before := noMetrics("a", 3, 4*time.Minute, 2*time.Minute)
+// What a replica that was running has settled is not reported by one that
+// starts afterwards. It still counts towards how often the event occurs.
+func TestObserveSkipsWhatARunningReplicaSettled(t *testing.T) {
+	e, got := newEvents(t, []string{"Warning"})
+	e.Settled = func(resourceVersion string, last time.Time) bool {
+		return resourceVersion == "100" && last.Equal(now.Add(-2*time.Minute))
+	}
+
+	before := versioned(noMetrics("a", 3, 4*time.Minute, 2*time.Minute), "100")
 	e.Observe(before)
 	if len(*got) != 0 {
-		t.Fatalf("submitted %d records for what occurred before, want none", len(*got))
+		t.Fatalf("submitted %d records for what was settled, want none", len(*got))
 	}
-	after := noMetrics("b", 1, 30*time.Second, 30*time.Second)
+	// Written later, whatever time it bears.
+	after := versioned(noMetrics("b", 1, 3*time.Minute, 3*time.Minute), "101")
 	e.Observe(after)
 	if len(*got) != 1 || (*got)[0].ID != "event/b/1" {
-		t.Fatalf("submitted %+v, want the event that occurred since", *got)
+		t.Fatalf("submitted %+v, want the event that nobody has settled", *got)
 	}
-	if n := (*got)[0].Event.Occurred((*got)[0].Time, 5*time.Minute); n != 4 {
-		t.Errorf("counted %d occurrences, want the three from before and this one", n)
+	if n := (*got)[0].Event.Occurred(now, 5*time.Minute); n != 4 {
+		t.Errorf("counted %d occurrences, want the three that were settled and this one", n)
 	}
 
 	// Once jeblog runs, an event is news whenever it is read.
-	e.Changed(before, noMetrics("a", 4, 4*time.Minute, 90*time.Second))
+	e.Changed(before, versioned(noMetrics("a", 4, 4*time.Minute, 90*time.Second), "100"))
 	if len(*got) != 2 {
 		t.Errorf("an occurrence read while running was not reported: %+v", *got)
+	}
+}
+
+// A record that a replica set out to deliver, and that nobody is known to
+// have delivered, is made again: whoever has it may be gone. Neither its
+// age nor what was said of the event stands in the way.
+func TestObserveKeepsWhatIsClaimedAndNotDelivered(t *testing.T) {
+	e, got := newEvents(t, []string{"Warning"})
+	e.Settled = func(string, time.Time) bool { return true }
+	e.Unfinished = func(id string) bool { return id == "event/claimed/2" || id == "event/old/1" }
+
+	e.Observe(versioned(noMetrics("dropped", 1, time.Minute, time.Minute), "7"))
+	e.Observe(versioned(noMetrics("claimed", 2, 2*time.Minute, time.Minute), "8"))
+	// Older than maxAge: its replica has been trying for long.
+	e.Observe(versioned(noMetrics("old", 1, 40*time.Minute, 40*time.Minute), "3"))
+	// The claim is on an earlier occurrence; this one has been dealt with.
+	e.Observe(versioned(noMetrics("claimed-before", 3, 2*time.Minute, time.Minute), "9"))
+	e.Unfinished = nil
+	e.Settled = nil
+	e.Observe(versioned(noMetrics("too-old", 1, 40*time.Minute, 40*time.Minute), "2"))
+
+	var ids []string
+	for _, rec := range *got {
+		ids = append(ids, rec.ID)
+	}
+	if want := []string{"event/claimed/2", "event/old/1"}; !slices.Equal(ids, want) {
+		t.Errorf("submitted %v, want %v", ids, want)
+	}
+}
+
+// At the moment a record is handed to the pipeline it is counted already,
+// and the version of its event is not said to be reached yet: the pipeline
+// may settle it at once, as it does a record it has had before, and the
+// heartbeat may ask at any time.
+func TestRecordIsCountedBeforeItIsHandedOver(t *testing.T) {
+	e, _ := newEvents(t, []string{"Warning"})
+	type seen struct {
+		id        string
+		unsettled int
+		upTo      string
+	}
+	var at []seen
+	e.Submit = func(rec *model.Record, _ func(context.Context, *model.Record)) {
+		at = append(at, seen{rec.ID, e.Unsettled(), e.SettledUpTo()})
+		e.Done()
+	}
+	handler := e.Handler().(cache.ResourceEventHandlerDetailedFuncs)
+	e.Listed("100")
+	// The first event after the list sees to it that the list is reported.
+	first := versioned(noMetrics("a", 1, time.Minute, time.Minute), "110")
+	handler.AddFunc(first, false)
+	handler.UpdateFunc(first, versioned(noMetrics("a", 2, time.Minute, 0), "120"))
+
+	want := []seen{{"event/a/1", 1, "100"}, {"event/a/2", 1, "110"}}
+	if !slices.Equal(at, want) {
+		t.Fatalf("when the records were handed over: %+v, want %+v", at, want)
+	}
+	if e.Unsettled() != 0 || e.SettledUpTo() != "120" {
+		t.Errorf("%d unsettled, settled up to %q; want 0 and 120", e.Unsettled(), e.SettledUpTo())
+	}
+}
+
+// What became of the events that were there is said once, in the log.
+func TestStartedSaysWhatBecameOfTheEventsThatWereThere(t *testing.T) {
+	var logged strings.Builder
+	e, got := newEvents(t, []string{"Warning"})
+	e.Logger = slog.New(slog.NewTextHandler(&logged, nil))
+	e.Settled = func(resourceVersion string, _ time.Time) bool { return resourceVersion == "7" }
+	e.Unfinished = func(id string) bool { return id == "event/claimed/1" }
+	handler := e.Handler().(cache.ResourceEventHandlerDetailedFuncs)
+	handler.AddFunc(versioned(noMetrics("dropped", 1, time.Minute, time.Minute), "7"), true)
+	handler.AddFunc(versioned(noMetrics("claimed", 1, time.Minute, time.Minute), "7"), true)
+	handler.AddFunc(versioned(noMetrics("old", 1, time.Hour, time.Hour), "8"), true)
+	handler.AddFunc(versioned(noMetrics("new", 1, time.Minute, time.Minute), "9"), true)
+	handler.AddFunc(versioned(noMetrics("newer", 1, time.Minute, time.Minute), "10"), true)
+	e.Started()
+	e.Started()
+	if len(*got) != 3 {
+		t.Fatalf("submitted %d records, want 3", len(*got))
+	}
+	for _, want := range []string{"found=5", "judged=2", "settledByAnotherReplica=1", "claimedAndNotDelivered=1", "olderThanMaxAge=1"} {
+		if strings.Count(logged.String(), want) != 1 {
+			t.Errorf("the log does not say %s once:\n%s", want, logged.String())
+		}
+	}
+}
+
+// The watcher says how far it has come only for what the pipeline has
+// settled, and only once the events that were there have been handed over.
+func TestEventsSayHowFarTheyHaveCome(t *testing.T) {
+	e, got := newEvents(t, []string{"Warning"})
+	handler := e.Handler().(cache.ResourceEventHandlerDetailedFuncs)
+
+	e.Listed("100")
+	handler.AddFunc(versioned(noMetrics("a", 1, time.Minute, time.Minute), "90"), true)
+	handler.AddFunc(versioned(noMetrics("b", 1, time.Minute, time.Minute), "40"), true)
+	normal := versioned(noMetrics("n", 1, time.Minute, time.Minute), "95")
+	normal.Type = "Normal"
+	handler.AddFunc(normal, true)
+	if upTo := e.SettledUpTo(); upTo != "" {
+		t.Fatalf("settled up to %q before the list was handed over", upTo)
+	}
+	e.Started()
+	if len(*got) != 2 || e.Unsettled() != 2 || e.SettledUpTo() != "" {
+		t.Fatalf("%d records, %d unsettled, settled up to %q; want two records that nobody has settled",
+			len(*got), e.Unsettled(), e.SettledUpTo())
+	}
+	e.Done()
+	if upTo := e.SettledUpTo(); upTo != "" {
+		t.Fatalf("settled up to %q with a record of the list unsettled", upTo)
+	}
+	e.Done()
+	if upTo := e.SettledUpTo(); upTo != "100" {
+		t.Fatalf("settled up to %q, want the version of the list", upTo)
+	}
+
+	// An event that makes no record moves it on; one that does, when its
+	// record is settled.
+	other := versioned(noMetrics("n", 2, time.Minute, 0), "110")
+	other.Type = "Normal"
+	handler.UpdateFunc(normal, other)
+	if upTo := e.SettledUpTo(); upTo != "110" {
+		t.Fatalf("settled up to %q, want 110", upTo)
+	}
+	handler.AddFunc(versioned(noMetrics("c", 1, 0, 0), "120"), false)
+	if upTo := e.SettledUpTo(); upTo != "110" || e.Unsettled() != 1 {
+		t.Fatalf("settled up to %q with %d unsettled, want 110 and one", upTo, e.Unsettled())
+	}
+	e.Done()
+	if upTo := e.SettledUpTo(); upTo != "120" {
+		t.Fatalf("settled up to %q, want 120", upTo)
+	}
+}
+
+// A replica that can no longer tell how far it has come says so, once:
+// nothing else shows it, and the replicas that start after it judge again
+// what it has dealt with.
+func TestEventsSayWhenTheyCanNoLongerTell(t *testing.T) {
+	e, _ := newEvents(t, []string{"Warning"})
+	var logged strings.Builder
+	e.Logger = slog.New(slog.NewTextHandler(&logged, nil))
+	e.Listed("1000")
+	e.Started()
+	if e.SettledUpTo() != "1000" || strings.Contains(logged.String(), "WARN") {
+		t.Fatalf("settled up to %q, logged %q", e.SettledUpTo(), logged.String())
+	}
+	// The store of the events was put back.
+	e.Listed("50")
+	e.Listed("60")
+	e.Done()
+	if e.SettledUpTo() != "" {
+		t.Errorf("settled up to %q after the versions went back", e.SettledUpTo())
+	}
+	if n := strings.Count(logged.String(), "no longer says how far it has come"); n != 1 || !strings.Contains(logged.String(), "went back") {
+		t.Errorf("said %d times that it can no longer tell, want once and why:\n%s", n, logged.String())
+	}
+	if e.Unsettled() != 0 {
+		t.Errorf("%d records unsettled, want none", e.Unsettled())
 	}
 }
 

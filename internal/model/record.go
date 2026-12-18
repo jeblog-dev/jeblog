@@ -62,9 +62,20 @@ type Record struct {
 	Reason   string    `json:"reason,omitempty"`
 	Message  string    `json:"message,omitempty"`
 
+	// Hint is what jeblog knows about records like this one, when they are
+	// usually nothing to act on.
+	Hint *Hint `json:"hint,omitempty"`
+
 	Crash     *Crash     `json:"crash,omitempty"`
 	Event     *Event     `json:"event,omitempty"`
 	Lifecycle *Lifecycle `json:"lifecycle,omitempty"`
+}
+
+// Hint says why a record is usually nothing to act on.
+type Hint struct {
+	// Name is what the configuration calls the hint, in match.hints.
+	Name string `json:"name"`
+	Text string `json:"text"`
 }
 
 // Crash carries the details of a terminated container.

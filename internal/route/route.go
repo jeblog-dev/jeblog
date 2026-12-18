@@ -3,6 +3,7 @@ package route
 
 import (
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,11 +23,27 @@ type Router struct {
 	ignore []config.Match
 	routes []config.Route
 	loc    *time.Location
+	hints  bool
 }
 
 // New returns a router for a validated configuration.
 func New(cfg *config.Config) *Router {
-	return &Router{ignore: cfg.Ignore, routes: cfg.Routes, loc: cfg.Location()}
+	return &Router{ignore: cfg.Ignore, routes: cfg.Routes, loc: cfg.Location(), hints: cfg.Hints.Enabled}
+}
+
+// Hint returns what there is to say about the record when it is of a kind
+// that is usually nothing to act on: the first hint that fits. It returns
+// nil when there is none or hints are turned off.
+func (r *Router) Hint(rec *model.Record) *model.Hint {
+	if !r.hints {
+		return nil
+	}
+	for _, h := range config.KnownHints() {
+		if Matches(h.Match, rec, r.loc) {
+			return &model.Hint{Name: h.Name, Text: h.Text}
+		}
+	}
+	return nil
 }
 
 // Ignored reports whether the record matches one of the ignore entries.
@@ -82,6 +99,9 @@ func Matches(m config.Match, rec *model.Record, loc *time.Location) bool {
 	if len(m.MessageContains) > 0 && !containsAny(m.MessageContains, rec.Message) {
 		return false
 	}
+	if len(m.MessageMatches) > 0 && !slices.ContainsFunc(m.MessageMatches, func(p config.Pattern) bool { return p.Found(rec.Message) }) {
+		return false
+	}
 	if len(m.EventTypes) > 0 {
 		if rec.Event == nil || !equalsAny(m.EventTypes, rec.Event.Type) {
 			return false
@@ -118,6 +138,9 @@ func Matches(m config.Match, rec *model.Record, loc *time.Location) bool {
 			return false
 		}
 	}
+	if len(m.Hints) > 0 && !hinted(m.Hints, rec, loc) {
+		return false
+	}
 	if len(m.Hours)+len(m.ExcludeHours) > 0 {
 		// The time of the record, like the age of the pod above: what
 		// happened at night is a night-time record, whenever it is delivered.
@@ -130,6 +153,17 @@ func Matches(m config.Match, rec *model.Record, loc *time.Location) bool {
 		}
 	}
 	return true
+}
+
+// hinted reports whether one of the hints that the patterns name is for the
+// record. Every hint counts, not only the one a message would show.
+func hinted(patterns []string, rec *model.Record, loc *time.Location) bool {
+	for _, h := range config.KnownHints() {
+		if config.HintNamed(patterns, h.Name) && Matches(h.Match, rec, loc) {
+			return true
+		}
+	}
+	return false
 }
 
 func during(hours []config.Hours, at time.Time) bool {

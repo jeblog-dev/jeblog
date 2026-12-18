@@ -315,30 +315,271 @@ func TestExampleDropsTheNoiseOfCronJobs(t *testing.T) {
 	}
 	router := New(cfg)
 
-	about := func(workload, reason, message string) *model.Record {
+	at := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	about := func(workload, reason, message string, going time.Duration) *model.Record {
 		rec := said(reason, message)
-		rec.Workload = workload
-		rec.Event.Object = workload
+		rec.Workload, rec.Event.Object = workload, workload
+		rec.Time, rec.Event.FirstSeen = at, at.Add(-going)
 		return rec
 	}
+	const forgot = "Saw a job that the controller did not create or forgot: report-manual-xyz"
 	for _, c := range []struct {
 		name string
 		rec  *model.Record
 		want bool
 	}{
 		{"a Job that was gone already", about("CronJob/report", "FailedDelete",
-			`Deleted job: jobs.batch "report-29958632" not found`), true},
+			`Deleted job: jobs.batch "report-29958632" not found`, 0), true},
 		{"a Job that may not be deleted", about("CronJob/report", "FailedDelete",
-			`Deleted job: jobs.batch "report-29958632" is forbidden: User "system:serviceaccount:kube-system:cronjob-controller" cannot delete resource "jobs"`), false},
-		{"a pod that was gone already", about("ReplicaSet/checkout-5d4f8", "FailedDelete",
-			`Error deleting: pods "checkout-5d4f8-x2x7k" not found`), false},
-		{"a Job started by hand", about("CronJob/report", "UnexpectedJob",
-			"Saw a job that the controller did not create or forgot: report-manual-xyz"), true},
-		{"a Job that failed", about("CronJob/report", "FailedCreate",
-			"Error creating job: quota exceeded"), false},
+			`Deleted job: jobs.batch "report-29958632" is forbidden: User "system:serviceaccount:kube-system:cronjob-controller" cannot delete resource "jobs" in API group "batch" in the namespace "shop"`, 0), false},
+		{"a role that was not found", about("CronJob/report", "FailedDelete",
+			`Deleted job: jobs.batch "report-29958632" is forbidden: User "system:kube-controller-manager" cannot delete resource "jobs" in API group "batch" in the namespace "shop": RBAC: clusterrole.rbac.authorization.k8s.io "system:controller:cronjob-controller" not found`, 0), false},
+		{"a webhook whose service was not found", about("CronJob/report", "FailedDelete",
+			`Deleted job: Internal error occurred: failed calling webhook "jobs.policy.example.com": failed to call webhook: Post "https://policy.kube-system.svc:443/validate?timeout=10s": service "policy" not found`, 0), false},
+		{"a webhook that says not found", about("CronJob/report", "FailedDelete",
+			`Deleted job: admission webhook "jobs.policy.example.com" denied the request: owner not found`, 0), false},
+		{"the same words about something else", about("Job/report-29958632", "FailedDelete",
+			`Deleted job: jobs.batch "report-29958632" not found`, 0), false},
+		{"a Job started by hand", about("CronJob/report", "UnexpectedJob", forgot, 10*time.Minute), true},
+		{"a Job nobody has finished in two hours", about("CronJob/report", "UnexpectedJob", forgot, 2*time.Hour), false},
+		{"the same reason about something else", about("Workflow/report", "UnexpectedJob", forgot, 10*time.Minute), false},
+		{"a Job that could not be made", about("CronJob/report", "FailedCreate",
+			"Error creating job: quota exceeded", 0), false},
 	} {
 		if got := router.Ignored(c.rec); got != c.want {
 			t.Errorf("%s: ignored = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+func TestMatchesMessage(t *testing.T) {
+	pattern := func(s string) config.Pattern {
+		p, err := config.ParsePattern(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	rec := said("FailedDelete", `Deleted job: jobs.batch "report-1" not found`)
+	for _, c := range []struct {
+		name     string
+		patterns []string
+		want     bool
+	}{
+		{"the whole message", []string{`^Deleted job: jobs\.batch "[^"]+" not found$`}, true},
+		{"a part of it", []string{`not found`}, true},
+		{"one of several", []string{`forbidden`, `not found$`}, true},
+		{"anchored where it does not begin", []string{`^not found`}, false},
+		{"another case", []string{`deleted job`}, false},
+		{"any case, when asked for", []string{`(?i)deleted job`}, true},
+		{"none of them", []string{`forbidden`, `timed out`}, false},
+	} {
+		m := config.Match{}
+		for _, p := range c.patterns {
+			m.MessageMatches = append(m.MessageMatches, pattern(p))
+		}
+		if got := Matches(m, rec, time.UTC); got != c.want {
+			t.Errorf("%s: matched = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func hintsOn(t *testing.T, on bool) *Router {
+	t.Helper()
+	cfg := config.Default()
+	cfg.Hints.Enabled = on
+	return New(&cfg)
+}
+
+// unhealthy is a failed probe of a pod that got to its node so long ago,
+// the probe having first failed so long ago.
+func unhealthy(pod, probe time.Duration) *model.Record {
+	at := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	rec := said("Unhealthy", "Readiness probe failed: connection refused")
+	rec.Time, rec.PodSince, rec.Event.FirstSeen = at, at.Add(-pod), at.Add(-probe)
+	return rec
+}
+
+func TestHint(t *testing.T) {
+	gone := said("FailedDelete", `Deleted job: jobs.batch "report-29958632" not found`)
+	gone.Workload, gone.Event.Object = "CronJob/report", "CronJob/report"
+	crashed := crash("shop", "Deployment/checkout", "app", "Unhealthy")
+	crashed.Time, crashed.PodSince = time.Now(), time.Now()
+
+	for _, c := range []struct {
+		name string
+		rec  *model.Record
+		want string
+	}{
+		{"a Job that was gone already", gone, "cronjob-job-gone"},
+		{"a pod that has just started", unhealthy(time.Minute, time.Minute), "pod-starting"},
+		{"a probe that has just begun to fail", unhealthy(time.Hour, time.Minute), "probe-failing-briefly"},
+		{"a probe that goes on failing", unhealthy(time.Hour, time.Hour), ""},
+		{"an event nothing is known about", said("BackOff", "Back-off restarting failed container"), ""},
+		{"a crash, whatever its reason", crashed, ""},
+	} {
+		got := hintsOn(t, true).Hint(c.rec)
+		switch {
+		case c.want == "" && got != nil:
+			t.Errorf("%s: hint %q, want none", c.name, got.Name)
+		case c.want != "" && (got == nil || got.Name != c.want || got.Text == ""):
+			t.Errorf("%s: hint %+v, want %s with its text", c.name, got, c.want)
+		}
+		if got := hintsOn(t, false).Hint(c.rec); got != nil {
+			t.Errorf("%s: hint %q though hints are turned off", c.name, got.Name)
+		}
+	}
+}
+
+func TestMatchesHints(t *testing.T) {
+	// Two hints are for a probe that fails in a pod that has just started.
+	// A message shows the first; matching goes by either.
+	young := unhealthy(time.Minute, time.Minute)
+	for _, c := range []struct {
+		name  string
+		hints []string
+		rec   *model.Record
+		want  bool
+	}{
+		{"the hint a message shows", []string{"pod-starting"}, young, true},
+		{"another hint that fits", []string{"probe-failing-briefly"}, young, true},
+		{"a glob", []string{"probe-*"}, young, true},
+		{"any case", []string{"Pod-Starting"}, young, true},
+		{"a hint for something else", []string{"cronjob-*", "kubelet-starting"}, young, false},
+		{"every hint, a record that has one", []string{"*"}, young, true},
+		{"every hint, a record that has none", []string{"*"}, unhealthy(time.Hour, time.Hour), false},
+		{"a hint that no longer fits", []string{"pod-starting"}, unhealthy(time.Hour, time.Minute), false},
+	} {
+		if got := Matches(config.Match{Hints: c.hints}, c.rec, time.UTC); got != c.want {
+			t.Errorf("%s: matched = %v, want %v", c.name, got, c.want)
+		}
+	}
+	// The other conditions of the entry still have to hold.
+	if Matches(config.Match{Hints: []string{"*"}, Namespaces: []string{"batch"}}, young, time.UTC) {
+		t.Error("a record of another namespace was matched by its hint alone")
+	}
+}
+
+// A hint becomes an ignore entry when somebody writes its name, so what
+// each of them takes is held here: for every hint the records it is for,
+// and the nearest ones it must leave alone.
+func TestEveryHintTakesWhatItSaysAndNoMore(t *testing.T) {
+	at := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	// about is an event said so long after the pod got to its node, and so
+	// long after it was first said.
+	about := func(reason, message, object string, pod, first time.Duration) *model.Record {
+		rec := said(reason, message)
+		rec.Time, rec.Event.FirstSeen = at, at.Add(-first)
+		if pod > 0 {
+			rec.PodSince = at.Add(-pod)
+		}
+		if object != "" {
+			rec.Workload, rec.Event.Object = object, object
+		}
+		return rec
+	}
+	// counted is an event that occurred n times in the last five minutes.
+	counted := func(reason string, n int) *model.Record {
+		rec := about(reason, "failed to get cpu utilization", "HorizontalPodAutoscaler/checkout", 0, time.Hour)
+		for i := range n {
+			rec.Event.Recent = append(rec.Event.Recent, at.Add(-time.Duration(n-1-i)*15*time.Second))
+		}
+		return rec
+	}
+	const gone = `Deleted job: jobs.batch "report-29958632" not found`
+	old, young := time.Hour, time.Minute
+
+	cases := map[string]struct{ takes, leaves []*model.Record }{
+		"pod-starting": {
+			takes: []*model.Record{
+				about("Unhealthy", "", "", 4*time.Minute, old), about("FailedMount", "", "", young, old),
+				about("NetworkNotReady", "", "", young, old), about("FailedCreatePodSandBox", "", "", young, old),
+			},
+			leaves: []*model.Record{
+				about("Unhealthy", "", "", 6*time.Minute, 6*time.Minute), about("FailedMount", "", "", old, old),
+				about("FailedMount", "", "", 0, old), about("BackOff", "", "", young, young),
+			},
+		},
+		"pod-waiting-for-node": {
+			takes:  []*model.Record{about("FailedScheduling", "", "", 4*time.Minute, young)},
+			leaves: []*model.Record{about("FailedScheduling", "", "", 6*time.Minute, young), about("FailedScheduling", "", "", 0, young)},
+		},
+		"kubelet-starting": {
+			takes:  []*model.Record{about("InvalidDiskCapacity", "", "Node/n1", 0, old)},
+			leaves: []*model.Record{about("NodeNotReady", "", "Node/n1", 0, young)},
+		},
+		"image-pulls-held-back": {
+			takes:  []*model.Record{about("Failed", "Failed to pull image: pull QPS exceeded", "", old, old)},
+			leaves: []*model.Record{about("Failed", "Failed to pull image: manifest unknown", "", old, old), about("BackOff", "pull QPS exceeded", "", old, old)},
+		},
+		"node-leaving": {
+			takes:  []*model.Record{about("NodeShutdown", "", "", old, old)},
+			leaves: []*model.Record{about("FailedDaemonPod", "", "DaemonSet/agent", 0, old), about("NodeNotReady", "", "", old, old)},
+		},
+		"daemon-pod-failed": {
+			takes:  []*model.Record{about("FailedDaemonPod", "", "DaemonSet/agent", 0, old)},
+			leaves: []*model.Record{about("FailedCreate", "", "DaemonSet/agent", 0, old), about("NodeShutdown", "", "", old, old)},
+		},
+		"probe-failing-briefly": {
+			takes:  []*model.Record{about("Unhealthy", "", "", old, 4*time.Minute)},
+			leaves: []*model.Record{about("Unhealthy", "", "", old, 6*time.Minute), about("BackOff", "", "", old, young)},
+		},
+		"autoscaler-without-metrics": {
+			takes:  []*model.Record{counted("FailedGetResourceMetric", 11), counted("FailedComputeMetricsReplicas", 1)},
+			leaves: []*model.Record{counted("FailedGetResourceMetric", 12), counted("FailedComputeMetricsReplicas", 12), counted("FailedGetScale", 1)},
+		},
+		"cronjob-job-gone": {
+			takes: []*model.Record{about("FailedDelete", gone, "CronJob/report", 0, old)},
+			leaves: []*model.Record{
+				about("FailedDelete", gone, "Job/report-1", 0, old),
+				about("FailedDelete", gone, "", 0, old),
+				about("FailedDelete", `Deleted job: Internal error occurred: failed calling webhook "policy.example.com": service "policy" not found`, "CronJob/report", 0, old),
+				about("FailedDelete", `Deleted job: jobs.batch "report-1" is forbidden: RBAC: clusterrole.rbac.authorization.k8s.io "edit" not found`, "CronJob/report", 0, old),
+				about("FailedCreate", gone, "CronJob/report", 0, old),
+			},
+		},
+		"cronjob-manual-job": {
+			takes: []*model.Record{about("UnexpectedJob", "", "CronJob/report", 0, 59*time.Minute)},
+			leaves: []*model.Record{
+				about("UnexpectedJob", "", "CronJob/report", 0, 61*time.Minute),
+				about("UnexpectedJob", "", "Job/report-1", 0, young),
+			},
+		},
+		"karpenter-node-replaced": {
+			takes:  []*model.Record{about("InstanceTerminating", "", "Node/n1", 0, old), about("TerminationGracePeriodExpiring", "", "Node/n1", 0, old)},
+			leaves: []*model.Record{about("FailedDraining", "", "Node/n1", 0, old)},
+		},
+		"karpenter-drain-waiting": {
+			takes:  []*model.Record{about("FailedDraining", "", "Node/n1", 0, 14*time.Minute), about("DeletingNodeFailed", "", "Node/n1", 0, young)},
+			leaves: []*model.Record{about("FailedDraining", "", "Node/n1", 0, 16*time.Minute), about("DeletingNodeFailed", "", "Node/n1", 0, old)},
+		},
+	}
+
+	for _, hint := range config.KnownHints() {
+		c, ok := cases[hint.Name]
+		if !ok || len(c.takes) == 0 || len(c.leaves) == 0 {
+			t.Errorf("hint %s: nothing here says what it takes and what it leaves", hint.Name)
+			continue
+		}
+		named := config.Match{Hints: []string{hint.Name}}
+		for i, rec := range c.takes {
+			if !Matches(named, rec, time.UTC) {
+				t.Errorf("hint %s does not take record %d that it is for: %s %q", hint.Name, i, rec.Reason, rec.Message)
+			}
+			// As a crash, the same is nobody's noise.
+			crashed := *rec
+			crashed.Kind, crashed.Event, crashed.Crash = model.KindCrash, nil, &model.Crash{}
+			if Matches(named, &crashed, time.UTC) {
+				t.Errorf("hint %s takes a crash", hint.Name)
+			}
+		}
+		for i, rec := range c.leaves {
+			if Matches(named, rec, time.UTC) {
+				t.Errorf("hint %s takes record %d that it must leave alone: %s %q", hint.Name, i, rec.Reason, rec.Message)
+			}
+		}
+	}
+	if len(cases) != len(config.KnownHints()) {
+		t.Errorf("%d hints are described here, and there are %d", len(cases), len(config.KnownHints()))
 	}
 }
