@@ -84,11 +84,30 @@ ignore:
   # eventFewerThan goes by how often instead. Dropped while the event, about
   # the same object and with the same reason, has occurred fewer than 8 times
   # in the last 5 minutes. within can be up to 1h.
+  #
+  # An autoscaler tries every 15 seconds, so 8 is two minutes: enough for a
+  # pod whose image is on its node, not for one that has to pull it first.
+  # There is little room above it. Kubernetes lets an autoscaler say some 12
+  # events of each reason in a row and then goes quiet, so a count above
+  # that is never reached, and one close to it only by an autoscaler that
+  # had nothing to say for a couple of hours.
   - kinds: [event]
     reasons: [FailedGetResourceMetric, FailedComputeMetricsReplicas]
     eventFewerThan:
       count: 8
       within: 5m
+  # A CronJob that trims its history and finds a Job gone already, deleted
+  # by its ttlSecondsAfterFinished. The Job was to go, so nothing is wrong.
+  # A delete that really fails has the same reason and another message.
+  - kinds: [event]
+    reasons: [FailedDelete]
+    workloads: [CronJob/*]
+    messageContains: ["not found"]
+  # A Job started by hand from a CronJob (kubectl create job --from). The
+  # CronJob says that it did not make it, over and over, until the Job has
+  # finished.
+  - kinds: [event]
+    reasons: [UnexpectedJob]
 
 sinks:
   # One JSON object per line on stdout, for Loki, Elasticsearch and the like.

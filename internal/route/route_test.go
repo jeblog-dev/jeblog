@@ -1,6 +1,7 @@
 package route
 
 import (
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -298,5 +299,46 @@ func TestRoute(t *testing.T) {
 	}
 	if r.Ignored(crash("kube-system", "", "c", "Error")) {
 		t.Error("kube-system crashes should not be ignored")
+	}
+}
+
+// The example drops what the controller of CronJobs says where nothing is
+// wrong, and only that.
+func TestExampleDropsTheNoiseOfCronJobs(t *testing.T) {
+	data, err := os.ReadFile("../../config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(data, func(name string) (string, bool) { return "https://example.test/" + name, true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := New(cfg)
+
+	about := func(workload, reason, message string) *model.Record {
+		rec := said(reason, message)
+		rec.Workload = workload
+		rec.Event.Object = workload
+		return rec
+	}
+	for _, c := range []struct {
+		name string
+		rec  *model.Record
+		want bool
+	}{
+		{"a Job that was gone already", about("CronJob/report", "FailedDelete",
+			`Deleted job: jobs.batch "report-29958632" not found`), true},
+		{"a Job that may not be deleted", about("CronJob/report", "FailedDelete",
+			`Deleted job: jobs.batch "report-29958632" is forbidden: User "system:serviceaccount:kube-system:cronjob-controller" cannot delete resource "jobs"`), false},
+		{"a pod that was gone already", about("ReplicaSet/checkout-5d4f8", "FailedDelete",
+			`Error deleting: pods "checkout-5d4f8-x2x7k" not found`), false},
+		{"a Job started by hand", about("CronJob/report", "UnexpectedJob",
+			"Saw a job that the controller did not create or forgot: report-manual-xyz"), true},
+		{"a Job that failed", about("CronJob/report", "FailedCreate",
+			"Error creating job: quota exceeded"), false},
+	} {
+		if got := router.Ignored(c.rec); got != c.want {
+			t.Errorf("%s: ignored = %v, want %v", c.name, got, c.want)
+		}
 	}
 }

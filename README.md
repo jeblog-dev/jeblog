@@ -185,7 +185,7 @@ count and a duration; `hours` and `excludeHours` are described
 | `kinds` | `[crash]` | `crash` or `event`. |
 | `namespaces` | `[shop, team-*]` | The namespace. |
 | `excludeNamespaces` | `[kube-*]` | Everything but these namespaces. |
-| `workloads` | `[Deployment/checkout, */api]` | The owner of the pod, as `Kind/name`. Pods of a Deployment are matched by the Deployment. |
+| `workloads` | `[Deployment/checkout, */api]` | The owner of the pod, as `Kind/name`. Pods of a Deployment are matched by the Deployment. An event about another object, such as a CronJob or an autoscaler, is matched by that object. |
 | `pods` | `[checkout-*]` | The pod name. |
 | `containers` | `[app]` | The container name. |
 | `reasons` | `[OOMKilled]` | The termination reason of a crash, or the reason of an event. |
@@ -415,20 +415,41 @@ event, and its first occurrence is soon hours old. `eventFewerThan` goes by
 how often instead: it takes an event that has occurred fewer than `count`
 times in the last `within`, the occurrence at hand included. All the events
 about the same object with the same reason are counted together, whatever
-their messages say. An autoscaler tries every 15 seconds, so with the
-numbers above it is reported at its eighth failure in a row, after not quite
-two minutes; a gap of a few attempts is not.
+their messages say: an autoscaler first says that it is unable to get the
+metrics and then that it did not receive any, and both count. An autoscaler
+tries every 15 seconds, so with the numbers above it is reported at its
+eighth failure in a row, after not quite two minutes; a gap of a few
+attempts is not.
 
-There is a limit to it, and it is not jeblog's. The components of
-Kubernetes hold their own events back: one gets 25 events of a type about
-one object through, whatever their reasons, and then one every five minutes,
-with the allowance growing back at that rate. So `count` has to be reached within that first run, which is why
-it is 8 and not 50; a problem that goes on is reported when it begins and
-not over and over; and one that returns before the allowance has grown back
-may not get enough events through to be reported at all. `within` can be up
-to an hour, for a low `count` over a long time. jeblog counts what it has
-seen: a replica that has just started works the past out from what the
-events say about themselves, and may report a little late.
+Two minutes are enough for a pod that starts from an image its node already
+has. A pod that lands on a node without the image has to be scheduled,
+pulled, started, found ready and measured before the autoscaler hears of
+it, and that can take three minutes or more: with a `count` of 8 it is
+reported although it mends by itself.
+
+A higher `count` helps less than it seems, because there is a limit to it,
+and it is not jeblog's. The components of Kubernetes hold their own events
+back: one gets 25 events of a type about one object through, whatever their
+reasons, and then one every five minutes, with the allowance growing back at
+that rate. An autoscaler without metrics spends two of them on every
+attempt, one for each of its reasons. So:
+
+- `count` has to be reached within that first run. Twelve or thirteen
+  events of each reason are all there is: a `count` above that is never
+  reached, and the event is dropped for good.
+- The higher `count` is, the fuller the allowance has to be. An autoscaler
+  that used it up on a pod that started slowly can reach a `count` of 8
+  again after an hour and a quarter, and one of 12 after nearly two hours.
+  A real problem before that does not get enough events through, and is
+  not reported at all.
+- A problem that goes on is reported when it begins and not over and over.
+
+So 8 errs on the side of a message too many, and 10 or 11 is as far as it
+is worth going where pods are slow to start. Where they take longer than
+three minutes, no `count` tells them from a failure. `within` can be up to an
+hour, for a low `count` over a long time. jeblog counts what it has seen: a
+replica that has just started works the past out from what the events say
+about themselves, and may report a little late.
 
 What is left after that is not passing. An event that has been counted
 thirty times is a condition, not a blip: an autoscaler that keeps saying it
@@ -441,6 +462,38 @@ ignore:
   - kinds: [event]
     workloads: [HorizontalPodAutoscaler/keda-hpa-*]
     reasons: [FailedGetResourceMetric, FailedComputeMetricsReplicas]
+```
+
+#### CronJobs
+
+The controller of CronJobs raises two warnings where nothing is wrong, in
+any cluster that has CronJobs.
+
+`FailedDelete`, with the message `Deleted job: jobs.batch "report-29958632"
+not found`. A CronJob keeps as many finished Jobs as its history limits
+allow and deletes the rest. When its Jobs have `ttlSecondsAfterFinished` as
+well, two controllers delete the same Jobs, and the CronJob finds some of
+them gone already. They were to go, so nothing is lost. It is said once
+about each such Job, so a `throttle` does not hold it back for long. A
+delete that really fails, because it is forbidden or times out, has the
+same reason, and so have the failures of other controllers; the kind and
+the message tell this one apart.
+
+`UnexpectedJob`, with the message `Saw a job that the controller did not
+create or forgot`. Somebody started a Job by hand, with `kubectl create job
+--from=cronjob/report`. Such a Job belongs to the CronJob, which did not
+start it and says so every time it looks, until the Job has finished. A
+controller that lost track of a Job of its own says the same, and the event
+does not tell which it was; there is nothing to do about either.
+
+```yaml
+ignore:
+  - kinds: [event]
+    reasons: [FailedDelete]
+    workloads: [CronJob/*]
+    messageContains: ["not found"]
+  - kinds: [event]
+    reasons: [UnexpectedJob]
 ```
 
 ### Reports about jeblog itself
