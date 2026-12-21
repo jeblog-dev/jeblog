@@ -111,9 +111,11 @@ func (o *Opsgenie) Send(ctx context.Context, rec *model.Record) error {
 // Check implements Checker. The alert API has no call that only asks about a
 // key, so an alert with nothing in it is sent, to the address the alerts go
 // to: the API answers 401 when it does not know the key, and when it does,
-// it refuses the alert for having no message. No alert is opened either way.
-// Only the 401 counts as a refusal; what else the API may say is about the
-// alert, or does not come from the API.
+// it refuses the alert for having no message, with 422, or 400 for some
+// fault it finds first. No alert is opened either way. Only the 401 counts
+// as a refusal. Any other answer does not show that the key was taken; it
+// may come from something on the way or from a wrong address, and it gets a
+// warning, without the body, which is not known to say nothing of the key.
 func (o *Opsgenie) Check(ctx context.Context) error {
 	req, err := post(ctx, o.what, o.cfg.APIURL, "GenieKey "+o.cfg.APIKey, []byte("{}"))
 	if err != nil {
@@ -125,12 +127,11 @@ func (o *Opsgenie) Check(ctx context.Context) error {
 	case err != nil:
 		return err
 	case status == http.StatusUnauthorized:
-		// Without the body: it is not known to say nothing of the key.
 		return &PermanentError{Err: fmt.Errorf("%s: the API key was refused: status %d", o.what, status)}
-	case status == http.StatusTooManyRequests || status >= 500:
-		return fmt.Errorf("%s: status %d", o.what, status)
+	case status == http.StatusUnprocessableEntity, status == http.StatusBadRequest:
+		return nil
 	}
-	return nil
+	return fmt.Errorf("%s: an alert with nothing in it was answered with status %d, which does not tell whether the key was taken", o.what, status)
 }
 
 func (o *Opsgenie) alert(rec *model.Record) alert {

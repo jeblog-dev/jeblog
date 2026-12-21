@@ -753,6 +753,8 @@ func checkSinks(ctx context.Context, log *slog.Logger, cfg *config.Config, sinks
 			answers[i] = sink.ErrUnchecked
 			continue
 		}
+		// A check that is cut short fails as a connection does, which is no
+		// refusal; a refusal is an answer, whenever it comes.
 		wg.Go(func() { answers[i] = checker.Check(ctx) })
 	}
 	wg.Wait()

@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -684,7 +686,7 @@ func destination(t *testing.T, reply http.HandlerFunc) (*httptest.Server, *asked
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		a.mu.Lock()
-		a.requests = append(a.requests, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+		a.requests = append(a.requests, r.Method+" "+r.URL.RequestURI()+" "+r.Header.Get("Authorization")+" "+r.Header.Get("Content-Type"))
 		a.bodies = append(a.bodies, string(body))
 		a.mu.Unlock()
 		reply(w, r)
@@ -724,7 +726,7 @@ func TestSlackCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 		requests, bodies := a.seen()
-		if len(requests) != 1 || requests[0] != "POST /api/auth.test Bearer xoxb-SECRET" || bodies[0] != "" {
+		if len(requests) != 1 || requests[0] != "POST /api/auth.test Bearer xoxb-SECRET application/x-www-form-urlencoded" || bodies[0] != "" {
 			t.Fatalf("asked %q with %q", requests, bodies)
 		}
 	})
@@ -747,6 +749,8 @@ func TestSlackCheck(t *testing.T) {
 		{"a proxy that lets nothing through", 403, `{"ok":false,"error":"invalid_auth"}`, "unknown"},
 		{"a gateway in trouble", 502, `bad gateway`, "unknown"},
 		{"a page instead of an answer", 200, `<html>sign in</html>`, "unknown"},
+		{"an answer that says nothing", 200, `{}`, "unknown"},
+		{"a no that says nothing", 200, `{"ok":false}`, "unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, _ := destination(t, says(tc.status, tc.body))
@@ -772,11 +776,36 @@ func TestSlackCheck(t *testing.T) {
 			t.Fatalf("err = %v after %d requests", err, len(requests))
 		}
 	})
-	t.Run("an API at an address of its own is not asked", func(t *testing.T) {
-		srv, a := destination(t, says(200, `{"ok":false,"error":"invalid_auth"}`))
-		err := NewSlack(config.Slack{Token: "t", Channel: "#x", APIURL: srv.URL + "/hooks/post"}).Check(context.Background())
-		if requests, _ := a.seen(); refusal(err) != "unchecked" || len(requests) != 0 {
-			t.Fatalf("err = %v after %d requests", err, len(requests))
+	for _, address := range []string{"/hooks/post", "/relay?method=chat.postMessage", "/relay/notchat.postMessage",
+		"/api/chat.postMessage/", "/api/CHAT.POSTMESSAGE", "/api/chat.postMessage#x", "/api/chat.postMessage?x=1",
+		"/api/chat.postMessage?"} {
+		t.Run("an API at "+address+" is not asked", func(t *testing.T) {
+			srv, a := destination(t, says(200, `{"ok":false,"error":"invalid_auth"}`))
+			err := NewSlack(config.Slack{Token: "t", Channel: "#x", APIURL: srv.URL + address}).Check(context.Background())
+			if requests, _ := a.seen(); refusal(err) != "unchecked" || len(requests) != 0 {
+				t.Fatalf("err = %v after %q", err, requests)
+			}
+		})
+	}
+	for address, asked := range map[string]string{
+		"/gw/slack/chat.postMessage":   "/gw/slack/auth.test",
+		"/gw%2Fslack/chat.postMessage": "/gw%2Fslack/auth.test",
+		"/a//chat.postMessage":         "/a//auth.test",
+		"/chat.postMessage":            "/auth.test",
+	} {
+		t.Run("an API at "+address+" is asked beside it", func(t *testing.T) {
+			srv, a := destination(t, says(200, `{"ok":true}`))
+			err := NewSlack(config.Slack{Token: "t", Channel: "#x", APIURL: srv.URL + address}).Check(context.Background())
+			if requests, _ := a.seen(); err != nil || len(requests) != 1 || !strings.HasPrefix(requests[0], "POST "+asked+" ") {
+				t.Fatalf("err = %v after %q", err, requests)
+			}
+		})
+	}
+	t.Run("an error that is not one of Slack's codes is not quoted", func(t *testing.T) {
+		srv, _ := destination(t, says(200, `{"ok":false,"error":"echo xoxb-SECRET"}`))
+		err := bot(srv).Check(context.Background())
+		if refusal(err) != "unknown" || strings.Contains(err.Error(), "SECRET") {
+			t.Fatalf("err = %v", err)
 		}
 	})
 	t.Run("Slack itself is asked at its own address", func(t *testing.T) {
@@ -803,7 +832,10 @@ func TestOpsgenieCheck(t *testing.T) {
 		{"a key the API does not know", 401, "refused"},
 		{"a key it knows: the alert has no message", 422, "accepted"},
 		{"an answer about the alert", 400, "accepted"},
-		{"a key without the right, or a proxy", 403, "accepted"},
+		{"a key without the right, or a proxy", 403, "unknown"},
+		{"a wrong address", 404, "unknown"},
+		{"something that takes anything", 202, "unknown"},
+		{"a page instead of an answer", 200, "unknown"},
 		{"told to slow down", 429, "unknown"},
 		{"the API in trouble", 503, "unknown"},
 	} {
@@ -818,7 +850,7 @@ func TestOpsgenieCheck(t *testing.T) {
 			}
 			// An alert with nothing in it, to where the alerts go.
 			requests, bodies := a.seen()
-			if len(requests) != 1 || requests[0] != "POST /v2/alerts GenieKey SECRET" || bodies[0] != "{}" {
+			if len(requests) != 1 || requests[0] != "POST /v2/alerts GenieKey SECRET application/json" || bodies[0] != "{}" {
 				t.Fatalf("asked %q with %q", requests, bodies)
 			}
 		})
@@ -843,5 +875,51 @@ func TestOpsgenieCheck(t *testing.T) {
 func TestStdoutIsNotAsked(t *testing.T) {
 	if _, ok := any(NewStdout(io.Discard)).(Checker); ok {
 		t.Fatal("stdout has nothing to ask")
+	}
+}
+
+// A check gives up when its context does, and then it says that it could
+// not tell, not that it was refused.
+func TestChecksGiveUpInTime(t *testing.T) {
+	hang := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-hang }))
+	// Cleanups run last first: the handlers have to be let go before Close
+	// waits for them.
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(hang) })
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() { <-hang; conn.Close() }()
+		}
+	}()
+	host, p, _ := net.SplitHostPort(l.Addr().String())
+	port, _ := strconv.Atoi(p)
+
+	for name, c := range map[string]Checker{
+		"slack":    NewSlack(config.Slack{Token: "t", Channel: "#x", APIURL: srv.URL + "/api/chat.postMessage"}),
+		"opsgenie": NewOpsgenie(config.Alerts{APIKey: "k", APIURL: srv.URL}),
+		"email":    NewEmail(config.Email{Host: host, Port: port, TLS: config.TLSNone, From: "a@example.com", To: []string{"b@example.com"}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			err := c.Check(ctx)
+			if took := time.Since(started); took > 5*time.Second {
+				t.Errorf("gave up after %s", took)
+			}
+			if refusal(err) != "unknown" {
+				t.Errorf("err = %v, want one that does not tell", err)
+			}
+		})
 	}
 }

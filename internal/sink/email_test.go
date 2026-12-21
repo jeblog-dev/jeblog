@@ -29,14 +29,19 @@ type smtpServer struct {
 	rejectTo  string // recipient to refuse with 550
 	deferTo   string // recipient to put off with 451
 	failData  int    // reply code for DATA, when not zero
-	mu        sync.Mutex
-	from      string
-	to        []string
-	data      string
-	loggedIn  string
-	listener  net.Listener
-	sessions  int
-	startTLSs int
+	hello     string // reply to EHLO and HELO, when not empty
+	authReply string // reply to AUTH, when not empty
+	// loginChallenge is said, in base64, after the password of AUTH LOGIN.
+	loginChallenge string
+	greetedAs      string
+	mu             sync.Mutex
+	from           string
+	to             []string
+	data           string
+	loggedIn       string
+	listener       net.Listener
+	sessions       int
+	startTLSs      int
 }
 
 func startSMTP(t *testing.T, s *smtpServer) (host string, port int) {
@@ -78,7 +83,17 @@ func (s *smtpServer) serve(conn net.Conn) {
 		switch {
 		case line == "":
 			return
+		case s.hello != "" && (strings.HasPrefix(cmd, "EHLO") || strings.HasPrefix(cmd, "HELO")):
+			say(s.hello)
+			if strings.HasPrefix(s.hello, "421") {
+				return
+			}
+		case s.authReply != "" && strings.HasPrefix(cmd, "AUTH"):
+			say(strings.ReplaceAll(s.authReply, "$LINE", line))
 		case strings.HasPrefix(cmd, "EHLO"):
+			s.mu.Lock()
+			s.greetedAs = strings.TrimSpace(line[len("EHLO"):])
+			s.mu.Unlock()
 			if s.auth != "" {
 				say("250-test")
 				say("250 AUTH " + s.auth)
@@ -99,6 +114,13 @@ func (s *smtpServer) serve(conn net.Conn) {
 			say("334 " + base64.StdEncoding.EncodeToString([]byte("Username:")))
 			user := b64(read())
 			say("334 " + base64.StdEncoding.EncodeToString([]byte("Password:")))
+			if s.loginChallenge != "" {
+				read()
+				say("334 " + base64.StdEncoding.EncodeToString([]byte(s.loginChallenge)))
+				read()
+				say("501 cancelled")
+				continue
+			}
 			if b64(read()) == "secret" {
 				s.mu.Lock()
 				s.loggedIn = "login:" + user
@@ -614,6 +636,73 @@ func TestEmailCheck(t *testing.T) {
 		l.Close()
 		if err := emailSink(host, port, login("secret")).Check(context.Background()); refusal(err) != "unknown" {
 			t.Fatalf("err = %v", err)
+		}
+	})
+	for _, tc := range []struct {
+		name, hello string
+		mode        string
+		login       bool
+		want        string
+	}{
+		{"a server that cannot greet just now, with STARTTLS", "451 4.3.2 try later", config.TLSStartTLS, false, "unknown"},
+		{"a server that closes, with STARTTLS", "421 4.3.2 closing", config.TLSStartTLS, false, "unknown"},
+		{"a server that cannot greet just now, with a login", "451 4.3.2 try later", config.TLSNone, true, "unknown"},
+		{"a server that will not serve this client, without a login", "550 5.7.1 not you", config.TLSNone, false, "refused"},
+		{"a server that will not serve this client, with STARTTLS", "550 5.7.1 not you", config.TLSStartTLS, false, "refused"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host, port := startSMTP(t, &smtpServer{hello: tc.hello, auth: "PLAIN"})
+			s := emailSink(host, port, func(c *config.Email) {
+				c.TLS = tc.mode
+				if tc.login {
+					c.Username, c.Password = "jeblog", "secret"
+				}
+			})
+			if err := s.Check(context.Background()); refusal(err) != tc.want {
+				t.Fatalf("err = %v, want %s", err, tc.want)
+			}
+		})
+	}
+	// A server may quote the command it refuses, whole, cut short or
+	// changed, and the command carries the credentials.
+	plain := base64.StdEncoding.EncodeToString([]byte("\x00jeblog\x00hunter2-password"))
+	for _, tc := range []struct{ name, offered, reply, want string }{
+		{"quoted whole", "PLAIN", `500 5.5.1 Command unrecognized: "$LINE"`, "refused"},
+		{"quoted in part", "PLAIN", "500 5.5.1 unrecognized: " + plain[:20] + "...", "refused"},
+		{"quoted without a code", "PLAIN", "Unknown command: $LINE", "unknown"},
+		{"quoted after a code that is none", "PLAIN", "5x0 $LINE", "unknown"},
+		{"the password in a challenge", "LOGIN", "bad hunter2-password", "unknown"},
+	} {
+		t.Run("a refused login "+tc.name+" says nothing of the password", func(t *testing.T) {
+			srv := &smtpServer{auth: tc.offered, authReply: tc.reply}
+			if tc.offered == "LOGIN" {
+				srv.authReply = ""
+				srv.loginChallenge = tc.reply
+			}
+			host, port := startSMTP(t, srv)
+			err := emailSink(host, port, login("hunter2-password")).Check(context.Background())
+			if refusal(err) != tc.want || strings.Contains(err.Error(), plain[:8]) || strings.Contains(err.Error(), "hunter2") {
+				t.Fatalf("err = %v, want %s", err, tc.want)
+			}
+		})
+	}
+	t.Run("a refused login keeps its codes", func(t *testing.T) {
+		host, port := startSMTP(t, &smtpServer{auth: "PLAIN"})
+		err := emailSink(host, port, login("WRONG")).Check(context.Background())
+		if refusal(err) != "refused" || !strings.Contains(err.Error(), "535") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("the server is greeted as localhost, as net/smtp does", func(t *testing.T) {
+		srv := &smtpServer{}
+		host, port := startSMTP(t, srv)
+		if err := emailSink(host, port, nil).Check(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		if srv.greetedAs != "localhost" {
+			t.Fatalf("greeted as %q", srv.greetedAs)
 		}
 	})
 }

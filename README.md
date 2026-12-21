@@ -150,25 +150,31 @@ A replica that starts asks where its sinks send to whether they will be let
 in, and does not start when one is refused: the pod fails, and says why in
 its log. Otherwise every record for that sink would be refused one by one,
 and nothing but the log would show it. In a rolling update the old replicas
-stay, and go on delivering.
+stay, and go on delivering. A replica that does not start delivers nothing,
+to any sink: when a token is revoked while jeblog runs, the replicas go on,
+and the first time they all are restarted at once, after a node is replaced
+for one, jeblog stops until the token is put right.
 
 | Sink | What is asked | What stops the start |
 | --- | --- | --- |
 | `slack` with a `token` | `auth.test`, which posts nothing. | Slack does not know the token, the token is revoked or expired, or the bot is gone. |
-| `email` | The connection, TLS and the login. No mail is sent. | The server refuses the connection or the login for good (a 5xx reply), offers no login that can be used, or no STARTTLS where that is asked for. |
+| `email` | The greeting, TLS and the login. No mail is sent. | The server refuses the client, the login or TLS for good (a 5xx reply), offers no login that can be used, or no STARTTLS where that is asked for. |
 | `opsgenie`, `jsm` | An alert with nothing in it, which the API refuses for its missing message once it has taken the key. No alert is opened. | The API answers 401: it does not know the key. |
 
 Only a sink that a route or `lifecycle.sinks` names is asked. Nothing is
-asked of an incoming webhook, which has no answer short of posting to it, or
-of a Slack API at an `apiURL` of its own. Whether the bot may post to the
-`channel` is not asked either: asking takes a scope that posting does not
-need. A wrong channel, or one the bot was not added to, still shows only
-when a record is refused.
+asked of an incoming webhook, which cannot be asked without posting to it.
+A Slack API at an `apiURL` of its own is asked at `auth.test` beside it when
+the path of the `apiURL` ends in `/chat.postMessage` and it has neither a
+query nor a fragment; any other is not asked. Whether the bot may post to the `channel` is not
+asked either: asking takes a scope that posting does not need. A wrong
+channel, or one the bot was not added to, still shows only when a record is
+refused.
 
 A destination that cannot be reached, or that answers anything else, does
 not stop the start: it may be back by the time there is a record. The
 replica logs a warning and starts. It waits up to 10 seconds for the
-answers.
+answers; a check cut short by that, or by the pod being stopped, gets a
+warning too.
 
 jeblog's own diagnostics go to standard error, so standard output carries
 nothing but records.

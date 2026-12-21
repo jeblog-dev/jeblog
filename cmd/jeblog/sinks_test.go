@@ -12,8 +12,6 @@ import (
 	"testing"
 	"time"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	"github.com/jeblog-dev/jeblog/internal/config"
 	"github.com/jeblog-dev/jeblog/internal/model"
 	"github.com/jeblog-dev/jeblog/internal/sink"
@@ -51,15 +49,17 @@ type silent struct{}
 func (silent) Send(context.Context, *model.Record) error { return nil }
 
 // fourSinks routes to chat and, for the reports about jeblog itself, to
-// mail; nothing goes to spare, and out cannot be asked.
+// mail, each after out, which cannot be asked; nothing goes to spare.
 func fourSinks(t *testing.T) *config.Config {
 	t.Helper()
 	cfg, err := config.Parse([]byte(`
 routes:
+  - name: quiet
+    sinks: [out]
   - name: all
-    sinks: [chat, out]
+    sinks: [out, chat]
 lifecycle:
-  sinks: [mail]
+  sinks: [out, mail]
 sinks:
   - name: chat
     type: stdout
@@ -84,7 +84,7 @@ func TestSinksAreAskedAtTheStart(t *testing.T) {
 		name              string
 		chat, mail, spare error
 		fails             []string // what the error says, when the start is to fail
-		warns             []string // sinks the log warns about
+		warns             []string // what the warnings say: sink=<name> once for each sink warned about
 		accepted          string   // what the log says was accepted
 	}{
 		{name: "all is well", accepted: "sinks=\"[chat mail]\""},
@@ -96,7 +96,7 @@ func TestSinksAreAskedAtTheStart(t *testing.T) {
 			fails: []string{`sink "chat"`, `sink "mail"`}},
 		{name: "a sink nothing goes to is not asked", spare: refusedToken, accepted: "sinks=\"[chat mail]\""},
 		{name: "a sink that cannot be reached is a warning", chat: down,
-			warns: []string{"sink=chat"}, accepted: "sinks=[mail]"},
+			warns: []string{"sink=chat", "connection refused"}, accepted: "sinks=[mail]"},
 		{name: "none can be reached", chat: down, mail: down, warns: []string{"sink=chat", "sink=mail"}},
 		{name: "one is refused and one cannot be reached", chat: down, mail: refusedToken,
 			fails: []string{`sink "mail"`}, warns: []string{"sink=chat"}},
@@ -123,7 +123,13 @@ func TestSinksAreAskedAtTheStart(t *testing.T) {
 			if chat.times() != 1 || mail.times() != 1 || spare.times() != 0 {
 				t.Errorf("asked chat %d, mail %d and spare %d times, want 1, 1 and 0", chat.times(), mail.times(), spare.times())
 			}
-			if got := strings.Count(logged.String(), "level=WARN"); got != len(tc.warns) {
+			sinksWarned := 0
+			for _, w := range tc.warns {
+				if strings.HasPrefix(w, "sink=") {
+					sinksWarned++
+				}
+			}
+			if got := strings.Count(logged.String(), "level=WARN"); got != sinksWarned {
 				t.Errorf("%d warnings, want %d:\n%s", got, len(tc.warns), logged.String())
 			}
 			for _, want := range tc.warns {
@@ -163,6 +169,36 @@ func TestSinkThatDoesNotAnswerIsNotWaitedFor(t *testing.T) {
 	if got := strings.Count(logged.String(), "level=WARN"); got != 2 {
 		t.Errorf("%d warnings, want one for each sink:\n%s", got, logged.String())
 	}
+
+	// One that hangs does not hide the refusal of another: they are asked
+	// side by side, and the refusal came before the time was up.
+	logged = &syncBuffer{}
+	log = slog.New(slog.NewTextHandler(logged, nil))
+	refusing := &answering{answer: func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+			return &sink.PermanentError{Err: errors.New("email: authentication: 535 no")}
+		}
+	}}
+	sinks["mail"] = refusing
+	if err := checkSinks(context.Background(), log, fourSinks(t), sinks, 300*time.Millisecond); err == nil || !strings.Contains(err.Error(), `sink "mail"`) {
+		t.Errorf("err = %v, want the refusal of mail", err)
+	}
+
+	// A refusal is an answer, also when the time ran out before the sink
+	// had done with the conversation.
+	logged = &syncBuffer{}
+	log = slog.New(slog.NewTextHandler(logged, nil))
+	sinks["mail"] = &answering{answer: func(ctx context.Context) error {
+		<-ctx.Done()
+		return &sink.PermanentError{Err: errors.New("email: authentication: 535 5.7.8")}
+	}}
+	if err := checkSinks(context.Background(), log, fourSinks(t), sinks, 300*time.Millisecond); err == nil || !strings.Contains(err.Error(), "535") {
+		t.Errorf("err = %v, want the refusal of mail", err)
+	}
+	sinks["mail"] = mail
 
 	// A replica that is stopped while it asks has nothing to warn about.
 	logged = &syncBuffer{}
@@ -234,9 +270,10 @@ func TestReplicaDoesNotStartWithATokenThatIsRefused(t *testing.T) {
 		t.Errorf("Slack was asked %q, want auth.test and nothing more", paths)
 	}
 	mu.Unlock()
-	leases, lerr := client.CoordinationV1().Leases("jeblog").List(context.Background(), metav1.ListOptions{})
-	if lerr != nil || len(leases.Items) != 0 {
-		t.Errorf("the replica left %d leases behind (%v), want none: it never joined", len(leases.Items), lerr)
+	// Before anything else, the cluster too.
+	if actions := client.Actions(); len(actions) != 0 {
+		t.Errorf("the replica asked the cluster %d things first, the first %s %s", len(actions),
+			actions[0].GetVerb(), actions[0].GetResource().Resource)
 	}
 }
 

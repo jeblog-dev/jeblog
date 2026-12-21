@@ -15,6 +15,7 @@ import (
 	"net/mail"
 	"net/smtp"
 	"net/textproto"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -98,7 +99,7 @@ func (e *Email) Send(ctx context.Context, rec *model.Record) error {
 }
 
 // Check implements Checker: it goes as far as a delivery does before it
-// names the sender, through the connection, TLS and the login, and leaves.
+// names the sender, through the greeting, TLS and the login, and leaves.
 // A server that asks for no login is only greeted.
 func (e *Email) Check(ctx context.Context) error {
 	return e.converse(ctx, func(c *smtp.Client) error {
@@ -145,6 +146,13 @@ func (e *Email) session(conn net.Conn, tlsConfig *tls.Config, then func(c *smtp.
 		return err
 	}
 	defer c.Close()
+	// net/smtp greets the server on the first command that needs it, and
+	// Extension drops the error of that: a server that cannot answer just
+	// now would look like one that offers neither STARTTLS nor a login,
+	// which no retry can change. Greeting first keeps the error.
+	if err := c.Hello("localhost"); err != nil {
+		return err
+	}
 
 	if e.cfg.TLS == config.TLSStartTLS {
 		if ok, _ := c.Extension("STARTTLS"); !ok {
@@ -170,7 +178,7 @@ func (e *Email) session(conn net.Conn, tlsConfig *tls.Config, then func(c *smtp.
 			return err
 		}
 		if err := c.Auth(auth); err != nil {
-			return fmt.Errorf("authentication: %w", err)
+			return fmt.Errorf("authentication: %w", refusedLogin(err))
 		}
 	}
 	return then(c)
@@ -222,6 +230,26 @@ func (e *Email) deliver(c *smtp.Client, msg []byte) error {
 	return nil
 }
 
+// enhancedStatus is the code at the start of a reply that says more
+// exactly what went wrong, e.g. 5.7.8 for credentials that are not taken.
+var enhancedStatus = regexp.MustCompile(`^[245]\.\d{1,3}\.\d{1,3}\b`)
+
+// refusedLogin keeps the server's words out of a failed login, all but its
+// codes: a server may quote the command it refuses, whole or cut short, and
+// the command carries the credentials, in base64. An answer that is not a
+// reply at all says nothing that can be acted on.
+func refusedLogin(err error) error {
+	var reply *textproto.Error
+	if !errors.As(err, &reply) {
+		var protocol textproto.ProtocolError
+		if errors.As(err, &protocol) {
+			return errors.New("the server's answer is not an SMTP reply")
+		}
+		return err
+	}
+	return &textproto.Error{Code: reply.Code, Msg: enhancedStatus.FindString(reply.Msg)}
+}
+
 // auth picks a mechanism the server offers. PLAIN is the standard one; some
 // servers, Microsoft 365 among them, only offer LOGIN.
 func (e *Email) auth(c *smtp.Client) (smtp.Auth, error) {
@@ -269,7 +297,8 @@ func (a *loginAuth) Next(fromServer []byte, more bool) ([]byte, error) {
 	case strings.HasPrefix(prompt, "password"):
 		return []byte(a.password), nil
 	}
-	return nil, fmt.Errorf("unexpected server challenge %q", fromServer)
+	// Not quoted: a challenge may say anything, the password included.
+	return nil, errors.New("unexpected server challenge")
 }
 
 // classifySMTP decides whether sending again can help: a 5xx reply is a

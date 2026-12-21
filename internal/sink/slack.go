@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -134,17 +136,26 @@ func (s *Slack) Send(ctx context.Context, rec *model.Record) error {
 // nothing else: it is not one, or it is one no longer.
 var slackRefusals = []string{"invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired"}
 
+// slackCode is what an error of the Web API looks like.
+var slackCode = regexp.MustCompile(`^[a-z_]{1,64}$`)
+
 // Check implements Checker for a bot token, by auth.test, which asks for no
-// scope and posts nothing. Whether the bot may post to the channel is not
-// asked: that takes a scope the bot does not need for posting. An incoming
-// webhook can only be asked by posting to it, and an API at an address of
-// its own may have no auth.test, so neither is checked.
+// scope and posts nothing. It is asked beside chat.postMessage, so an apiURL
+// of its own is asked too, as long as its path ends in chat.postMessage and
+// it has neither a query nor a fragment; any other is not asked, and neither is an incoming
+// webhook, which cannot be asked without posting to it. Whether the bot may
+// post to the channel is not asked: that takes a scope the bot does not need
+// for posting.
 func (s *Slack) Check(ctx context.Context) error {
-	base, ok := strings.CutSuffix(s.cfg.APIURL, "chat.postMessage")
-	if s.cfg.Token == "" || !ok {
+	if s.cfg.Token == "" {
 		return ErrUnchecked
 	}
-	req, err := post(ctx, "slack", base+"auth.test", "Bearer "+s.cfg.Token, nil)
+	// Beside it, character for character, as the address is written.
+	u, err := url.Parse(s.cfg.APIURL)
+	if err != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || !strings.HasSuffix(u.EscapedPath(), "/chat.postMessage") {
+		return ErrUnchecked
+	}
+	req, err := post(ctx, "slack", strings.TrimSuffix(s.cfg.APIURL, "chat.postMessage")+"auth.test", "Bearer "+s.cfg.Token, nil)
 	if err != nil {
 		return err
 	}
@@ -167,9 +178,11 @@ func (s *Slack) Check(ctx context.Context) error {
 		return nil
 	case slices.Contains(slackRefusals, result.Error):
 		return &PermanentError{Err: fmt.Errorf("slack: the token was refused: %s", result.Error)}
-	default:
-		return fmt.Errorf("slack: auth.test: %s", plainHead(result.Error, 100))
+	case slackCode.MatchString(result.Error):
+		return fmt.Errorf("slack: auth.test: %s", result.Error)
 	}
+	// Not quoted: it is not one of Slack's codes, and nobody knows what it says.
+	return errors.New("slack: auth.test: an answer that is neither a yes nor one of Slack's errors")
 }
 
 // message renders a record. The summary is escaped like the blocks: an
