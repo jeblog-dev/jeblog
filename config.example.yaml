@@ -3,7 +3,8 @@
 #
 # ${NAME} in a string value is replaced by the environment variable NAME.
 # Use it for everything secret. jeblog refuses to start when a referenced
-# variable is not set.
+# variable is not set, and when Slack, the mail server or the alert API
+# refuses the token, password or key it was given.
 
 # Shown in every message, so that several clusters can share a channel.
 cluster: production

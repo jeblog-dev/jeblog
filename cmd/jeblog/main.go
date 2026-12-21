@@ -135,6 +135,11 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config.Config, client cli
 	if err != nil {
 		return err
 	}
+	// Before anything else: a replica that cannot deliver must not take
+	// records from one that can.
+	if err := checkSinks(ctx, log, cfg, sinks, sinksTimeout); err != nil {
+		return err
+	}
 	leases := claim.NewLeases(client.CoordinationV1().Leases(namespace), instance, identity)
 
 	var pipe *pipeline.Pipeline
@@ -715,6 +720,65 @@ func awaitObjects(ctx context.Context, log *slog.Logger, caches []*objectCache, 
 			}
 		}
 	}
+}
+
+// sinksTimeout is how long the start waits for the sinks to say whether
+// they take what they were given.
+const sinksTimeout = 10 * time.Second
+
+// checkSinks asks the destination of every sink that is in use, by a route
+// or for the reports about jeblog itself, whether it takes the token, key or
+// password the sink was given. A refusal is an error, and jeblog does not
+// start: the records would be refused one by one, and nobody would be told
+// but the log. A destination that cannot be asked now is another matter. It
+// may be back by the time there is a record, so that is a warning.
+func checkSinks(ctx context.Context, log *slog.Logger, cfg *config.Config, sinks map[string]sink.Sink, timeout time.Duration) error {
+	used := map[string]bool{}
+	for _, r := range cfg.Routes {
+		for _, name := range r.Sinks {
+			used[name] = true
+		}
+	}
+	for _, name := range cfg.Lifecycle.Sinks {
+		used[name] = true
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	answers := make([]error, len(cfg.Sinks))
+	var wg sync.WaitGroup
+	for i, s := range cfg.Sinks {
+		checker, ok := sinks[s.Name].(sink.Checker)
+		if !ok || !used[s.Name] {
+			answers[i] = sink.ErrUnchecked
+			continue
+		}
+		wg.Go(func() { answers[i] = checker.Check(ctx) })
+	}
+	wg.Wait()
+
+	var refused []error
+	var accepted []string
+	for i, s := range cfg.Sinks {
+		var permanent *sink.PermanentError
+		switch err := answers[i]; {
+		case err == nil:
+			accepted = append(accepted, s.Name)
+		case errors.Is(err, sink.ErrUnchecked):
+		case errors.As(err, &permanent):
+			refused = append(refused, fmt.Errorf("sink %q: %w", s.Name, err))
+		case ctx.Err() == nil || errors.Is(ctx.Err(), context.DeadlineExceeded):
+			log.Warn("could not ask where the sink sends to whether it takes what the sink was given; if it does not, "+
+				"only this log will say so, record by record", "sink", s.Name, "error", err)
+		}
+	}
+	if len(refused) > 0 {
+		return fmt.Errorf("a sink was refused where it sends to, and could deliver nothing: %w", errors.Join(refused...))
+	}
+	if len(accepted) > 0 {
+		log.Info("the sinks were asked, and take what they were given", "sinks", accepted)
+	}
+	return nil
 }
 
 // announce finds out whether jeblog was already running, reports how this

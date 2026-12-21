@@ -110,7 +110,8 @@ numbers and words like `true` in quotes (`SMTP_PASSWORD: "48151623"`): YAML
 would otherwise turn them into something else, and the chart refuses them.
 
 A reference is replaced after the file is parsed, so a secret can contain any
-character. jeblog refuses to start when a referenced variable is missing.
+character. jeblog refuses to start when a referenced variable is missing,
+and when a token, a key or a password is [refused where it is used](#sinks).
 
 [`config.example.yaml`](config.example.yaml) shows every option with comments.
 
@@ -144,6 +145,30 @@ Notes:
   the container and the reason. A container that keeps crashing therefore
   updates one open alert instead of paging on every restart. Set `priority`
   (`P1` to `P5`), `tags` and `responders` per sink.
+
+A replica that starts asks where its sinks send to whether they will be let
+in, and does not start when one is refused: the pod fails, and says why in
+its log. Otherwise every record for that sink would be refused one by one,
+and nothing but the log would show it. In a rolling update the old replicas
+stay, and go on delivering.
+
+| Sink | What is asked | What stops the start |
+| --- | --- | --- |
+| `slack` with a `token` | `auth.test`, which posts nothing. | Slack does not know the token, the token is revoked or expired, or the bot is gone. |
+| `email` | The connection, TLS and the login. No mail is sent. | The server refuses the connection or the login for good (a 5xx reply), offers no login that can be used, or no STARTTLS where that is asked for. |
+| `opsgenie`, `jsm` | An alert with nothing in it, which the API refuses for its missing message once it has taken the key. No alert is opened. | The API answers 401: it does not know the key. |
+
+Only a sink that a route or `lifecycle.sinks` names is asked. Nothing is
+asked of an incoming webhook, which has no answer short of posting to it, or
+of a Slack API at an `apiURL` of its own. Whether the bot may post to the
+`channel` is not asked either: asking takes a scope that posting does not
+need. A wrong channel, or one the bot was not added to, still shows only
+when a record is refused.
+
+A destination that cannot be reached, or that answers anything else, does
+not stop the start: it may be back by the time there is a record. The
+replica logs a warning and starts. It waits up to 10 seconds for the
+answers.
 
 jeblog's own diagnostics go to standard error, so standard output carries
 nothing but records.
@@ -868,7 +893,8 @@ spec:
   start: restart the pods when it changes (the chart does that with a
   checksum annotation).
 - **Secrets** reach jeblog as environment variables, one for every `${NAME}`
-  in the configuration. It refuses to start when one is missing.
+  in the configuration. It refuses to start when one is missing, and when
+  one is [refused where it is used](#sinks).
 - **`--instance`** names the installation in its Leases. Leave the default,
   `jeblog`, unless two installations keep their Leases in the same namespace;
   then give each its own name. All the replicas of one installation must use
@@ -975,7 +1001,8 @@ make run
 `jeblog --config <file> --validate` checks a configuration without
 connecting to anything. It also catches addresses and secrets that could
 never work, such as a URL without `https://` or a token that ends with a
-newline.
+newline. Whether a token is the right one, only a replica that starts finds
+out.
 
 ### Releasing
 

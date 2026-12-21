@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -126,6 +127,48 @@ func (s *Slack) Send(ctx context.Context, rec *model.Record) error {
 		return fmt.Errorf("slack: %s", result.Error)
 	default:
 		return &PermanentError{Err: fmt.Errorf("slack: %s", result.Error)}
+	}
+}
+
+// slackRefusals are the answers of auth.test that are about the token and
+// nothing else: it is not one, or it is one no longer.
+var slackRefusals = []string{"invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired"}
+
+// Check implements Checker for a bot token, by auth.test, which asks for no
+// scope and posts nothing. Whether the bot may post to the channel is not
+// asked: that takes a scope the bot does not need for posting. An incoming
+// webhook can only be asked by posting to it, and an API at an address of
+// its own may have no auth.test, so neither is checked.
+func (s *Slack) Check(ctx context.Context) error {
+	base, ok := strings.CutSuffix(s.cfg.APIURL, "chat.postMessage")
+	if s.cfg.Token == "" || !ok {
+		return ErrUnchecked
+	}
+	req, err := post(ctx, "slack", base+"auth.test", "Bearer "+s.cfg.Token, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	status, _, data, err := exchange(s.client, req, "slack")
+	if err != nil {
+		return err
+	}
+	// Slack answers a call it has understood with 200, whatever it says;
+	// anything else may come from something on the way.
+	var result struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if status != http.StatusOK || json.Unmarshal(data, &result) != nil {
+		return fmt.Errorf("slack: auth.test: an answer that is not Slack's, with status %d", status)
+	}
+	switch {
+	case result.OK:
+		return nil
+	case slices.Contains(slackRefusals, result.Error):
+		return &PermanentError{Err: fmt.Errorf("slack: the token was refused: %s", result.Error)}
+	default:
+		return fmt.Errorf("slack: auth.test: %s", plainHead(result.Error, 100))
 	}
 }
 

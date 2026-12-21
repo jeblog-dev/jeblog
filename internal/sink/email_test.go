@@ -13,6 +13,7 @@ import (
 	"mime/quotedprintable"
 	"net"
 	"net/mail"
+	"net/smtp"
 	"strconv"
 	"strings"
 	"sync"
@@ -432,7 +433,7 @@ func TestEmailErrors(t *testing.T) {
 		}
 	})
 	// The test server is on this machine, the one place a password may go in
-	// the clear. deliver is handed the connection, so the sink can believe it
+	// the clear. session is handed the connection, so the sink can believe it
 	// is talking to another host.
 	remote := func(t *testing.T, srv *smtpServer, mutate func(*config.Email)) error {
 		t.Helper()
@@ -443,7 +444,8 @@ func TestEmailErrors(t *testing.T) {
 		}
 		defer conn.Close()
 		s := emailSink("relay.example.com", port, mutate)
-		if err := s.deliver(conn, nil, s.message(eventRecord())); err != nil {
+		msg := s.message(eventRecord())
+		if err := s.session(conn, nil, func(c *smtp.Client) error { return s.deliver(c, msg) }); err != nil {
 			return classifySMTP(err)
 		}
 		return nil
@@ -549,4 +551,69 @@ func TestEmailShowsTheHint(t *testing.T) {
 	if want := "Hint: A node is <on> its way. To drop records like this one, add an entry with hints: [pod-waiting-for-node] to ignore."; !strings.Contains(string(body), want) {
 		t.Errorf("body does not contain %q:\n%s", want, body)
 	}
+}
+
+func TestEmailCheck(t *testing.T) {
+	login := func(password string) func(*config.Email) {
+		return func(c *config.Email) { c.Username, c.Password = "jeblog", password }
+	}
+	t.Run("logs in and sends nothing", func(t *testing.T) {
+		srv := &smtpServer{auth: "PLAIN"}
+		host, port := startSMTP(t, srv)
+		if err := emailSink(host, port, login("secret")).Check(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		if srv.loggedIn != "plain:jeblog" || srv.from != "" || len(srv.to) != 0 || srv.data != "" {
+			t.Fatalf("logged in as %q, from %q, to %q, data %q", srv.loggedIn, srv.from, srv.to, srv.data)
+		}
+	})
+	for _, offered := range []string{"PLAIN", "LOGIN"} {
+		t.Run("a password the server does not take, by "+offered, func(t *testing.T) {
+			srv := &smtpServer{auth: offered}
+			host, port := startSMTP(t, srv)
+			err := emailSink(host, port, login("WRONG")).Check(context.Background())
+			if refusal(err) != "refused" || !strings.Contains(err.Error(), "authentication") || strings.Contains(err.Error(), "WRONG") {
+				t.Fatalf("err = %v, want a refusal that does not quote the password", err)
+			}
+		})
+	}
+	t.Run("a server that offers no way to log in", func(t *testing.T) {
+		host, port := startSMTP(t, &smtpServer{})
+		if err := emailSink(host, port, login("secret")).Check(context.Background()); refusal(err) != "refused" {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("a server without STARTTLS where it is asked for", func(t *testing.T) {
+		host, port := startSMTP(t, &smtpServer{})
+		err := emailSink(host, port, func(c *config.Email) { c.TLS = config.TLSStartTLS }).Check(context.Background())
+		if refusal(err) != "refused" || !strings.Contains(err.Error(), "STARTTLS") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("without a login the server is only greeted", func(t *testing.T) {
+		srv := &smtpServer{}
+		host, port := startSMTP(t, srv)
+		if err := emailSink(host, port, nil).Check(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		if srv.sessions != 1 || srv.from != "" || srv.data != "" {
+			t.Fatalf("%d sessions, from %q, data %q", srv.sessions, srv.from, srv.data)
+		}
+	})
+	t.Run("nobody there", func(t *testing.T) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, p, _ := net.SplitHostPort(l.Addr().String())
+		port, _ := strconv.Atoi(p)
+		l.Close()
+		if err := emailSink(host, port, login("secret")).Check(context.Background()); refusal(err) != "unknown" {
+			t.Fatalf("err = %v", err)
+		}
+	})
 }

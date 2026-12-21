@@ -94,7 +94,22 @@ func (e *Email) logger() *slog.Logger {
 // Send implements Sink.
 func (e *Email) Send(ctx context.Context, rec *model.Record) error {
 	msg := e.message(rec)
+	return e.converse(ctx, func(c *smtp.Client) error { return e.deliver(c, msg) })
+}
 
+// Check implements Checker: it goes as far as a delivery does before it
+// names the sender, through the connection, TLS and the login, and leaves.
+// A server that asks for no login is only greeted.
+func (e *Email) Check(ctx context.Context) error {
+	return e.converse(ctx, func(c *smtp.Client) error {
+		_ = c.Quit()
+		return nil
+	})
+}
+
+// converse connects to the server and logs in, as far as the configuration
+// asks for that, and leaves the rest of the conversation to then.
+func (e *Email) converse(ctx context.Context, then func(c *smtp.Client) error) error {
 	ctx, cancel := context.WithTimeout(ctx, emailTimeout)
 	defer cancel()
 	addr := net.JoinHostPort(e.cfg.Host, strconv.Itoa(e.cfg.Port))
@@ -118,13 +133,13 @@ func (e *Email) Send(ctx context.Context, rec *model.Record) error {
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 
-	if err := e.deliver(conn, tlsConfig, msg); err != nil {
+	if err := e.session(conn, tlsConfig, then); err != nil {
 		return classifySMTP(err)
 	}
 	return nil
 }
 
-func (e *Email) deliver(conn net.Conn, tlsConfig *tls.Config, msg []byte) error {
+func (e *Email) session(conn net.Conn, tlsConfig *tls.Config, then func(c *smtp.Client) error) error {
 	c, err := smtp.NewClient(conn, e.cfg.Host)
 	if err != nil {
 		return err
@@ -158,6 +173,10 @@ func (e *Email) deliver(conn net.Conn, tlsConfig *tls.Config, msg []byte) error 
 			return fmt.Errorf("authentication: %w", err)
 		}
 	}
+	return then(c)
+}
+
+func (e *Email) deliver(c *smtp.Client, msg []byte) error {
 	if err := c.Mail(e.from); err != nil {
 		return err
 	}

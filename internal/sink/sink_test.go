@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -660,5 +662,186 @@ func TestSinksShowTheHint(t *testing.T) {
 	raw, err := json.Marshal(hintedRecord())
 	if err != nil || !strings.Contains(string(raw), `"hint":{"name":"pod-waiting-for-node","text":`) {
 		t.Errorf("stdout: the record is written without its hint: %s (%v)", raw, err)
+	}
+}
+
+// asked is a destination that remembers what it was asked.
+type asked struct {
+	mu       sync.Mutex
+	requests []string // method, path and authorization
+	bodies   []string
+}
+
+func (a *asked) seen() ([]string, []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.requests), slices.Clone(a.bodies)
+}
+
+func destination(t *testing.T, reply http.HandlerFunc) (*httptest.Server, *asked) {
+	t.Helper()
+	a := &asked{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		a.mu.Lock()
+		a.requests = append(a.requests, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+		a.bodies = append(a.bodies, string(body))
+		a.mu.Unlock()
+		reply(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, a
+}
+
+func says(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}
+}
+
+// refusal tells the three answers of a check apart.
+func refusal(err error) string {
+	var permanent *PermanentError
+	switch {
+	case err == nil:
+		return "accepted"
+	case errors.Is(err, ErrUnchecked):
+		return "unchecked"
+	case errors.As(err, &permanent):
+		return "refused"
+	}
+	return "unknown"
+}
+
+func TestSlackCheck(t *testing.T) {
+	bot := func(srv *httptest.Server) *Slack {
+		return NewSlack(config.Slack{Token: "xoxb-SECRET", Channel: "#x", APIURL: srv.URL + "/api/chat.postMessage"})
+	}
+	t.Run("asks auth.test, with the token, and posts nothing", func(t *testing.T) {
+		srv, a := destination(t, says(200, `{"ok":true,"team":"t","user":"jeblog"}`))
+		if err := bot(srv).Check(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		requests, bodies := a.seen()
+		if len(requests) != 1 || requests[0] != "POST /api/auth.test Bearer xoxb-SECRET" || bodies[0] != "" {
+			t.Fatalf("asked %q with %q", requests, bodies)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"a token that is none", 200, `{"ok":false,"error":"invalid_auth"}`, "refused"},
+		{"no token", 200, `{"ok":false,"error":"not_authed"}`, "refused"},
+		{"a token of a bot that is gone", 200, `{"ok":false,"error":"account_inactive"}`, "refused"},
+		{"a token taken back", 200, `{"ok":false,"error":"token_revoked"}`, "refused"},
+		{"a token that ran out", 200, `{"ok":false,"error":"token_expired"}`, "refused"},
+		{"Slack in trouble", 200, `{"ok":false,"error":"internal_error"}`, "unknown"},
+		{"a workspace on the move", 200, `{"ok":false,"error":"team_added_to_org"}`, "unknown"},
+		{"something Slack has not said before", 200, `{"ok":false,"error":"brand_new_error"}`, "unknown"},
+		{"told to slow down", 429, `{"ok":false,"error":"ratelimited"}`, "unknown"},
+		{"a proxy that knows no auth.test", 404, `not found`, "unknown"},
+		{"a proxy that lets nothing through", 403, `{"ok":false,"error":"invalid_auth"}`, "unknown"},
+		{"a gateway in trouble", 502, `bad gateway`, "unknown"},
+		{"a page instead of an answer", 200, `<html>sign in</html>`, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := destination(t, says(tc.status, tc.body))
+			err := bot(srv).Check(context.Background())
+			if got := refusal(err); got != tc.want {
+				t.Fatalf("err = %v: %s, want %s", err, got, tc.want)
+			}
+			if err != nil && strings.Contains(err.Error(), "SECRET") {
+				t.Fatalf("the error quotes the token: %v", err)
+			}
+		})
+	}
+	t.Run("a refusal says which", func(t *testing.T) {
+		srv, _ := destination(t, says(200, `{"ok":false,"error":"token_revoked"}`))
+		if err := bot(srv).Check(context.Background()); err == nil || !strings.Contains(err.Error(), "token_revoked") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("a webhook is not asked", func(t *testing.T) {
+		srv, a := destination(t, says(200, "ok"))
+		err := NewSlack(config.Slack{WebhookURL: srv.URL + "/services/T000/B000/SECRET"}).Check(context.Background())
+		if requests, _ := a.seen(); refusal(err) != "unchecked" || len(requests) != 0 {
+			t.Fatalf("err = %v after %d requests", err, len(requests))
+		}
+	})
+	t.Run("an API at an address of its own is not asked", func(t *testing.T) {
+		srv, a := destination(t, says(200, `{"ok":false,"error":"invalid_auth"}`))
+		err := NewSlack(config.Slack{Token: "t", Channel: "#x", APIURL: srv.URL + "/hooks/post"}).Check(context.Background())
+		if requests, _ := a.seen(); refusal(err) != "unchecked" || len(requests) != 0 {
+			t.Fatalf("err = %v after %d requests", err, len(requests))
+		}
+	})
+	t.Run("Slack itself is asked at its own address", func(t *testing.T) {
+		if got := NewSlack(config.Slack{Token: "t", Channel: "#x"}).cfg.APIURL; got != "https://slack.com/api/chat.postMessage" {
+			t.Fatalf("the default address is %q, and auth.test is looked for beside it", got)
+		}
+	})
+	t.Run("nobody there", func(t *testing.T) {
+		srv, _ := destination(t, says(200, `{"ok":true}`))
+		s := bot(srv)
+		srv.Close()
+		if err := s.Check(context.Background()); refusal(err) != "unknown" || strings.Contains(err.Error(), "SECRET") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+func TestOpsgenieCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   string
+	}{
+		{"a key the API does not know", 401, "refused"},
+		{"a key it knows: the alert has no message", 422, "accepted"},
+		{"an answer about the alert", 400, "accepted"},
+		{"a key without the right, or a proxy", 403, "accepted"},
+		{"told to slow down", 429, "unknown"},
+		{"the API in trouble", 503, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, a := destination(t, says(tc.status, `{"message":"it says something about SECRET"}`))
+			err := NewOpsgenie(config.Alerts{APIKey: "SECRET", APIURL: srv.URL + "/v2/alerts"}).Check(context.Background())
+			if got := refusal(err); got != tc.want {
+				t.Fatalf("err = %v: %s, want %s", err, got, tc.want)
+			}
+			if err != nil && strings.Contains(err.Error(), "SECRET") {
+				t.Fatalf("the error quotes the key or the answer: %v", err)
+			}
+			// An alert with nothing in it, to where the alerts go.
+			requests, bodies := a.seen()
+			if len(requests) != 1 || requests[0] != "POST /v2/alerts GenieKey SECRET" || bodies[0] != "{}" {
+				t.Fatalf("asked %q with %q", requests, bodies)
+			}
+		})
+	}
+	t.Run("jsm says so by its own name", func(t *testing.T) {
+		srv, _ := destination(t, says(401, ""))
+		err := NewJSM(config.Alerts{APIKey: "k", APIURL: srv.URL}).Check(context.Background())
+		if refusal(err) != "refused" || !strings.HasPrefix(err.Error(), "jsm: the API key was refused") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("nobody there", func(t *testing.T) {
+		srv, _ := destination(t, says(422, ""))
+		s := NewOpsgenie(config.Alerts{APIKey: "k", APIURL: srv.URL})
+		srv.Close()
+		if err := s.Check(context.Background()); refusal(err) != "unknown" {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+func TestStdoutIsNotAsked(t *testing.T) {
+	if _, ok := any(NewStdout(io.Discard)).(Checker); ok {
+		t.Fatal("stdout has nothing to ask")
 	}
 }

@@ -40,6 +40,19 @@ type PermanentError struct{ Err error }
 func (e *PermanentError) Error() string { return e.Err.Error() }
 func (e *PermanentError) Unwrap() error { return e.Err }
 
+// Checker is a sink that can ask its destination, without delivering
+// anything, whether it takes what the sink was configured with: a token, a
+// key, a password. Check returns a PermanentError when the destination has
+// said that it does not, and ErrUnchecked when the sink has no way of asking.
+// Any other error means that there was no telling: the destination could not
+// be reached, or answered something else.
+type Checker interface {
+	Check(ctx context.Context) error
+}
+
+// ErrUnchecked is returned by Check when nothing was asked.
+var ErrUnchecked = errors.New("there is no asking without sending")
+
 // Build creates the configured sinks, keyed by name.
 func Build(cfg *config.Config, stdout io.Writer) (map[string]Sink, error) {
 	out := make(map[string]Sink, len(cfg.Sinks))
@@ -92,6 +105,23 @@ func post(ctx context.Context, what, target, authorization string, body []byte) 
 // every HTTP sink: 429 means slow down, 5xx means try again, any other
 // failure will not get better by retrying. It returns the response body.
 func do(client *http.Client, req *http.Request, what string) ([]byte, error) {
+	status, after, data, err := exchange(client, req, what)
+	switch {
+	case err != nil:
+		return nil, err
+	case status == http.StatusTooManyRequests:
+		return data, &RetryAfterError{After: after, Err: fmt.Errorf("%s: rate limited", what)}
+	case status >= 500:
+		return data, fmt.Errorf("%s: status %d", what, status)
+	case status < 200 || status >= 300:
+		return data, &PermanentError{Err: fmt.Errorf("%s: status %d: %s", what, status, strings.TrimSpace(string(data)))}
+	}
+	return data, nil
+}
+
+// exchange sends a request and returns the status of the response, how long
+// it asks to wait before the next one, and its body.
+func exchange(client *http.Client, req *http.Request, what string) (status int, after time.Duration, data []byte, err error) {
 	resp, err := client.Do(req)
 	if err != nil {
 		// The address may be a secret (a Slack webhook), and *url.Error prints it.
@@ -99,28 +129,20 @@ func do(client *http.Client, req *http.Request, what string) ([]byte, error) {
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return nil, fmt.Errorf("%s: %w", what, err)
+		return 0, 0, nil, fmt.Errorf("%s: %w", what, err)
 	}
 	defer resp.Body.Close()
 	limit := int64(errorBodyLimit)
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		limit = responseLimit
 	}
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
+	data, _ = io.ReadAll(io.LimitReader(resp.Body, limit))
 
-	switch {
-	case resp.StatusCode == http.StatusTooManyRequests:
-		after := 5 * time.Second
-		if n, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && n > 0 {
-			after = time.Duration(n) * time.Second
-		}
-		return data, &RetryAfterError{After: after, Err: fmt.Errorf("%s: rate limited", what)}
-	case resp.StatusCode >= 500:
-		return data, fmt.Errorf("%s: status %d", what, resp.StatusCode)
-	case resp.StatusCode < 200 || resp.StatusCode >= 300:
-		return data, &PermanentError{Err: fmt.Errorf("%s: status %d: %s", what, resp.StatusCode, strings.TrimSpace(string(data)))}
+	after = 5 * time.Second
+	if n, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && n > 0 {
+		after = time.Duration(n) * time.Second
 	}
-	return data, nil
+	return resp.StatusCode, after, data, nil
 }
 
 // hint is what a message says after the record's own words when the record

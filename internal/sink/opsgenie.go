@@ -108,6 +108,31 @@ func (o *Opsgenie) Send(ctx context.Context, rec *model.Record) error {
 	return err
 }
 
+// Check implements Checker. The alert API has no call that only asks about a
+// key, so an alert with nothing in it is sent, to the address the alerts go
+// to: the API answers 401 when it does not know the key, and when it does,
+// it refuses the alert for having no message. No alert is opened either way.
+// Only the 401 counts as a refusal; what else the API may say is about the
+// alert, or does not come from the API.
+func (o *Opsgenie) Check(ctx context.Context) error {
+	req, err := post(ctx, o.what, o.cfg.APIURL, "GenieKey "+o.cfg.APIKey, []byte("{}"))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	status, _, _, err := exchange(o.client, req, o.what)
+	switch {
+	case err != nil:
+		return err
+	case status == http.StatusUnauthorized:
+		// Without the body: it is not known to say nothing of the key.
+		return &PermanentError{Err: fmt.Errorf("%s: the API key was refused: status %d", o.what, status)}
+	case status == http.StatusTooManyRequests || status >= 500:
+		return fmt.Errorf("%s: status %d", o.what, status)
+	}
+	return nil
+}
+
 func (o *Opsgenie) alert(rec *model.Record) alert {
 	where := subject(rec)
 
